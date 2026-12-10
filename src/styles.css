@@ -266,7 +266,7 @@ body.hide-cursor, body.hide-cursor * { cursor: none !important; }
    the label hangs below it, top-anchored, so a two-line label (PlayStation®
    / Network) grows downward like the real XMB. */
 .cat { position: absolute; transform: translate(-50%, -50%); display: block;
-  transition: left 0.34s cubic-bezier(.34,1.08,.42,1), top 0.34s cubic-bezier(.34,1.08,.42,1), opacity 0.34s ease; cursor: pointer; }
+  transition: left .25s cubic-bezier(.06,.28,.2,1), top .25s cubic-bezier(.06,.28,.2,1), opacity .34s ease; cursor: pointer; }
 .cat .sysicon { width: 11.25vh; height: 11.25vh; opacity: 0.85; }
 .cat.sel .sysicon { width: 16.51vh; height: 16.51vh; opacity: 0.9; }
 /* on a bright background (yellow, gold, silver months) the console's icons

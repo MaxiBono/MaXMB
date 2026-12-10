@@ -999,6 +999,11 @@ export class Xmb {
   _gotoCat(i) {
     if (i === this.selCat) return;
     this.audio.play(i > this.selCat ? "cursor_down" : "cursor_up", 0.5);
+    // a copy of the list being left, to slide out (any earlier one is dropped)
+    this._oldList?.remove();
+    const old = this._oldList = this.$items.cloneNode(true);
+    old.inert = true;
+    const dx = Math.sign(i - this.selCat) * CAT_GAP_SEL * this.root.clientWidth;
     // Remember the top-level position in the column we're leaving, and restore
     // the remembered one for the column we're entering (T15).
     if (!this._colSel) this._colSel = {};
@@ -1012,6 +1017,13 @@ export class Xmb {
     this._layoutCats(w, h);   // categories slide (CSS transition) rather than snap
     this.$crumb.classList.remove("show");
     this._renderItems(w, h);
+    // the old list slides out and fades as the new one slides in
+    const timing = { duration: 250, easing: "cubic-bezier(.06,.28,.2,1)" };
+    this.$items.after(old);
+    old.animate({ translate: ["0px", `${-dx}px`], opacity: [1, 0] }, { ...timing, fill: "forwards" })
+      .onfinish = () => old.remove();
+    this.$items.getAnimations().forEach((a) => a.cancel());
+    this.$items.animate({ translate: [`${dx}px`, "0px"], opacity: [0, 1] }, timing);
     this._onSelect();
     this._liveRefresh(this.columns[i].id);
   }
