@@ -6,7 +6,7 @@
 import { assetUrl, call, cmpBase, listen, logLine, noExt } from "./api.js";
 import { consoleBadge, esc } from "./xmb-shared.js";
 import { gradeIcon, popFit, popHTML, popIn, popOut } from "./tpop.js";
-import { avatarSrc, avatarFillStyle, isStockAvatar } from "./ui.js";
+import { artWait, avatarSrc, avatarFillStyle, isStockAvatar } from "./ui.js";
 export { gradeIcon, popHTML };
 
 const GRADE_NAME = { B: "Bronze", S: "Silver", G: "Gold", P: "Platinum" };
@@ -117,6 +117,10 @@ function nextPop(audio) {
   el.innerHTML = popHTML(p); el.classList.remove("tpop-plain"); popFit(el);
   // (shown once its picture is there)
   const img = el.querySelector(".tpop-icon img");
+  // (a trophy's own picture that can't be read: its grade's picture instead, as in the pop-up
+  // window -- popup.js --, never an empty box or a broken picture)
+  if (img && p.kind === "trophy") img.addEventListener("error", () => { if (img.dataset.fb) return; img.dataset.fb = "1";
+    img.src = `./assets/icons/trophy/trophy128_tex_grade_${{ B: "bronze", S: "silver", G: "gold", P: "platinum" }[p.grade] || "bronze"}.png`; });
   let shown = false;
   const show = () => { if (shown) return; shown = true; popIn(el); if (p.kind === "trophy") audio.play("trophy", 0.9); };
   if (img && !img.complete) { img.addEventListener("load", show, { once: true }); img.addEventListener("error", show, { once: true }); setTimeout(show, 600); } else show();
@@ -132,13 +136,55 @@ const RA_CONSOLES = { "playstation": "PS1", "playstation 2": "PS2", "playstation
   "game gear": "Game Gear", "neo geo cd": "Neo Geo", "pc engine/turbografx-16": "PC Engine", "xbox": "Xbox" };
 const fmtKey = (c) => RA_CONSOLES[String(c || "").toLowerCase()] || c;
 const isAcct = (f) => String(f || "").startsWith("acct:");
+// one of a collection's games (its part of the set's trophies: their IDs start with "<part>:"),
+// shown as a game of its own: its title, its list's picture
+const partSet = (s, p) => ({ ...s, title: p.title, icon: p.icon || s.icon, _part: p.id,
+  trophies: (s.trophies || []).filter((t) => String(t.id).startsWith(p.id + ":")) });
 
 export const TrophyMethods = {
+  // ---- the background sync (as Steam Friends' minute): after the user signed in, every minute the
+  // menus are free -- not while the Web Browser, a player or viewer is open, a game runs, or Trophy
+  // Collection's own check or loading screen is on --, the system checks the lists quietly and reads
+  // what changed (the stores every 10 minutes), one game at a time at a low priority; held, it waits
+  // where it was (trophies_bg_hold). The lists it gives taken at once, drawn again only if changed.
+  _tbPollStart() {
+    if (this._tbPollT) return;
+    this._tbPollRan = 0; this._tbPollTick = Date.now(); this._tbHeld = null;
+    this._tbPollT = setInterval(() => {
+      const now = Date.now(), d = Math.max(0, now - this._tbPollTick); this._tbPollTick = now;
+      const held = this._tbPaused();
+      if (held !== this._tbHeld) { this._tbHeld = held; call("trophies_bg_hold", { hold: held }).catch(() => {}); }
+      if (held) return;
+      this._tbPollRan += d;
+      if (this._tbPollRan < 60000) return;
+      this._tbPollRan = 0;
+      this._tbOnce();
+    }, 1000);
+  },
+  _tbPollStop() { clearInterval(this._tbPollT); this._tbPollT = 0; },
+  _tbPaused() {
+    if (this._browserActive || this._inGame || this._tSyncing || this._tEntering) return true;
+    const o = this.overlay;
+    return !!o && [this.photoViewer, this.videoViewer, this.musicPlayer, this.photoGrid].includes(o);
+  },
+  async _tbOnce() {
+    if (!this.user || !this._allGames || this._tbBusy || this._tBusy || this._tbPaused()) return;
+    const user = this.user.id;
+    this._tbBusy = true; this._tbStale = false;
+    try {
+      if (this._tUser !== user || !this._tSets) await this._trophyLoad(false);
+      const sets = await call("trophies_background", { user, games: this._trophyGames() });
+      // (taken only if still this user's, and Trophy Collection's own sync didn't start meanwhile)
+      if (Array.isArray(sets) && !this._tbStale && this.user && this.user.id === user && this._tUser === user) { this._trophyTake(sets, true); this._trophyChanged(); }
+    } catch (e) {}
+    finally { this._tbBusy = false; }
+  },
+
   // the games in the system (content\Games)
   _trophyGames() {
     // (how each starts too: a hand-added game's shortcut tells its store or its program)
     // (Game Settings > Trophies Off: left out)
-    return (this._allGames || []).filter((g) => g.folder && g.trophies !== false).map((g) => ({ folder: g.folder, title: String(g.title || ""), launch: String(g.launch || "") }));
+    return (this._allGames || []).filter((g) => g.folder && g.trophies !== false).map((g) => ({ folder: g.folder, title: String(g.trophyTitle || g.title || ""), launch: String(g.launch || "") }));
   },
   // the trophies: what's kept (saved lists: the level on the card, at once);
   // refresh: read again from their sources (only by the sync, Trophy Collection)
@@ -182,10 +228,17 @@ export const TrophyMethods = {
     } catch (e) {}
     this._tEntering = false;
     if (need.changed || need.stores) return this._trophySync(it);
-    this._drill(it, true);
+    this._trophyOpen(it);
+  },
+  // Trophy Collection opened after its check or its loading screen: only from where it was chosen
+  // (its row still the one chosen; anything else -- the menus moved meanwhile --: not opened)
+  _trophyOpen(it) {
+    const lvl = this._level && this._level();
+    if (it && lvl && lvl.items && lvl.items[lvl.sel] === it && !this.overlay) this._drill(it, true);
   },
   async _trophySync(it) {
     if (this._tSyncing) return;
+    this._tbStale = true;   // (a background sync's lists, if one was going: not taken -- this one's are newer --)
     const user = this.user && this.user.id; if (!user) return;
     this._tSyncing = true;
     const scr = new TrophySync(this.audio);
@@ -202,11 +255,15 @@ export const TrophyMethods = {
     // the progress: told by the back end, and asked for 4 times a second too
     // (so the bar moves even if a message is missed)
     let told = 0, asked = 0;
-    unlisten = await listen("trophy-sync", (p) => { told++; scr.progress(p.done, p.total); });
+    let tAns = 0, tTook = 0, tLast = 0;
+    // (when the count first reached its end -- the bar then at 99%, not ready yet --: for the log, how
+    // long it waited there for the lists)
+    const at100 = (d, t) => { if (!tLast && t && d >= t) tLast = performance.now(); };
+    unlisten = await listen("trophy-sync", (p) => { told++; scr.progress(p.done, p.total); at100(p.done, p.total); });
     if (cancelled && typeof unlisten === "function") { unlisten(); unlisten = null; }
     const poll = setInterval(() => {
       if (!scr.el) { clearInterval(poll); return; }
-      call("trophies_sync_progress").then((p) => { if (p && p.total) { asked++; scr.progress(p.done, p.total); } }).catch(() => {});
+      call("trophies_sync_progress").then((p) => { if (p && p.total) { asked++; scr.progress(p.done, p.total); at100(p.done, p.total); } }).catch(() => {});
     }, 250);
     const t0 = performance.now();
     try {
@@ -215,21 +272,24 @@ export const TrophyMethods = {
       if (games.length && !cancelled) {
         this._tBusy = true;
         // (null: the read failed, so nothing is taken for gone)
-        const sets = await call("trophies_refresh", { user, games }).catch((e) => { console.warn("trophies", e); return null; });
+        const sets = await call("trophies_refresh", { user, games, screen: true }).catch((e) => { console.warn("trophies", e); return null; });
+        tAns = performance.now();
         if (this._tUser === user && sets) this._trophyTake(sets, !cancelled);
+        tTook = performance.now();
       }
       clearInterval(poll);
       if (cancelled) { this._trophyChanged(); return; }
-      // (100% shown a moment before it closes; the screen shown a moment at least, as the console's)
-      scr.progress(1, 1);
+      // (ready: 100% shown a moment before it closes; the screen shown a moment at least, as the console's)
+      scr.ready = true; scr.progress(1, 1);
       const left = Math.max(400, 900 - (performance.now() - t0)); await new Promise((r) => setTimeout(r, left));
       // (in the log: how long, and how the progress arrived)
-      logLine("info", `trophy sync screen: ${Math.round(performance.now() - t0)} ms, ${told} progress messages, ${asked} progress answers`);
+      logLine("info", `trophy sync screen: ${Math.round(performance.now() - t0)} ms, ${told} progress messages, ${asked} progress answers` +
+        (tAns ? `; every game counted ${tLast ? Math.round(tAns - tLast) : "?"} ms before the lists came (the bar at 99% meanwhile); lists answered at ${Math.round(tAns - t0)} ms, taken in ${Math.round(tTook - tAns)} ms, then 100%` : ""));
     } finally { this._tBusy = false; clearInterval(poll); this._trophyProfileNow(); }
     if (cancelled) return;
     finish();
     this._trophyChanged();
-    if (it) this._drill(it, true);
+    if (it) this._trophyOpen(it);
   },
   _trophyInit() {
     if (this._tInit) return; this._tInit = true;
@@ -248,7 +308,8 @@ export const TrophyMethods = {
         let img = fr.querySelector(".art-img");
         if (!img) { img = document.createElement("img"); img.className = "art-img"; img.alt = ""; fr.prepend(img); }
         img.src = it.icon.art;
-        fr.classList.remove("art-loading"); fr.querySelectorAll(".art-spin, .art-flat").forEach((n) => n.remove());
+        // (the loading icon until it's there; one that can't be shown keeps it, ui-core.js artWait)
+        artWait(img);
       }
     });
     // a trophy's picture fetched
@@ -369,16 +430,41 @@ export const TrophyMethods = {
       // (an account game's: Steam's main capsule, else its store's picture, the loading icon until it's fetched)
       const art = g.trophy ? assetUrl(g.trophy) : g.icon ? assetUrl(g.icon) : s.icon ? assetUrl(s.icon) : g.acct ? "" : "./assets/icons/system/default_game.png";
       return { kind: "drill", title, tgame: true, tset: s, tconsole: g.acct ? (s.console || "PC") : (g.console || "PS3"), icon: { art, gameArt: true },
-        childrenFn() { return this._trophyItems(folder); } };
+        // (a collection -- one port, several games, each its own list --: its games first, by name)
+        childrenFn() { return s.parts && s.parts.length ? this._trophyPartItems(folder) : this._trophyItems(folder); } };
     });
     // (the level is drawn again when the trophies change)
     queueMicrotask(() => { const l = this._level(); if (l && l.items === items) l.trophyFn = this._trophyGameItems; });
     return items;
   },
+  // a collection's games, each with its own list (its title, its list's picture), as the games are listed
+  _trophyPartItems(folder) {
+    const whole = this._tSets && this._tSets.get(folder);
+    if (!whole) return [];
+    const g = (this._allGames || []).find((x) => x.folder === folder) || {};
+    const sets = (whole.parts || []).map((p) => partSet(whole, p)).filter((x) => x.trophies.length);
+    sets.sort((a, b) => cmpBase(a.title, b.title));
+    const sort = (this.user && this.user.trophySort) || "title";
+    if (sort !== "title") {
+      const upd = (s) => (s.trophies || []).reduce((m, t) => Math.max(m, t.earned || 0), 0);
+      const by = new Map(sets.map((s, i) => [s, i]));
+      sets.sort((a, b) => (sort === "upd_asc" ? upd(a) - upd(b) : upd(b) - upd(a)) || by.get(a) - by.get(b));
+    }
+    const items = sets.map((s) => {
+      const part = s._part;
+      const art = s.icon ? assetUrl(s.icon) : g.icon ? assetUrl(g.icon) : "./assets/icons/system/default_game.png";
+      return { kind: "drill", title: s.title, tgame: true, tset: s, tconsole: g.console || "PS4", icon: { art, gameArt: true },
+        childrenFn() { return this._trophyItems(folder, part); } };
+    });
+    queueMicrotask(() => { const l = this._level(); if (l && l.items === items) l.trophyFn = () => this._trophyPartItems(folder); });
+    return items;
+  },
   // one game's trophies
-  _trophyItems(folder) {
-    const s = this._tSets && this._tSets.get(folder);
-    if (!s) return [];
+  _trophyItems(folder, part = "") {
+    const whole = this._tSets && this._tSets.get(folder);
+    if (!whole) return [];
+    const p = part && (whole.parts || []).find((x) => x.id === part);
+    const s = p ? partSet(whole, p) : whole;
     // (an add-on's trophies after the game's own, each part in its order)
     const list = [...s.trophies.filter((t) => !t.addon), ...s.trophies.filter((t) => t.addon)];
     const items = list.map((t) => {
@@ -387,12 +473,14 @@ export const TrophyMethods = {
       return { kind: "action", act: "trophy_info", troph: t, tset: s, title: secret ? "Hidden Trophy" : t.name, sub,
         icon: { art: this._trophyIconUrl(t), gameArt: true, plainLabel: true, artCls: `troph-art${t.earned == null ? " troph-locked" : ""}${t.addon && t.earned == null ? " troph-addon" : ""}` } };
     });
-    queueMicrotask(() => { const l = this._level(); if (l && l.items === items) l.trophyFn = () => this._trophyItems(folder); });
+    queueMicrotask(() => { const l = this._level(); if (l && l.items === items) l.trophyFn = () => this._trophyItems(folder, part); });
     return items;
   },
   _trophyIconUrl(t) {
     if (t.earned == null) return LOCKED_TILE;
-    if (t.autoPlat) return gradeIcon("P");
+    // (the Platinum the system adds: the Platinum glyph; a PlayStation version's or a RetroAchievements
+    // Mastery's: its picture, once it's here)
+    if (t.autoPlat && !t.icon) return gradeIcon("P");
     return t.icon ? assetUrl(t.icon) : "";
   },
   // a trophy's picture now there
@@ -404,7 +492,7 @@ export const TrophyMethods = {
     let img = fr.querySelector(".art-img");
     if (!img) { img = document.createElement("img"); img.className = "art-img"; img.alt = ""; fr.appendChild(img); }
     img.src = url;
-    fr.classList.remove("art-loading"); fr.querySelectorAll(".art-spin, .art-flat").forEach((n) => n.remove());
+    artWait(img, this._secFlat && this._secFlat());
   },
   // the rows' own parts (_makeItemEl): a game's progress, a trophy's grade
   _trophyDecorate(el, it) {
@@ -512,8 +600,8 @@ export const TrophyMethods = {
         if (this.user) { this.user.trophySort = val; this._persistUser(); }
         this.gameMenu.close(); done();
         // (the list in its new order, the same game still chosen)
-        const lvl = this._level(), f = it.tset.folder;
-        if (lvl && lvl.trophyFn) { lvl.items = lvl.trophyFn.call(this); lvl.sel = Math.max(0, lvl.items.findIndex((x) => x.tset && x.tset.folder === f)); this._render(); this._onSelect(); }
+        const lvl = this._level(), f = it.tset.folder, pt = it.tset._part || "";
+        if (lvl && lvl.trophyFn) { lvl.items = lvl.trophyFn.call(this); lvl.sel = Math.max(0, lvl.items.findIndex((x) => x.tset && x.tset.folder === f && (x.tset._part || "") === pt)); this._render(); this._onSelect(); }
         return;
       }
       if (id === "info") { this.audio.play("enter", 0.5); this.gameMenu.close(); done(); this._trophyGameInfo(it); return; }
@@ -528,7 +616,7 @@ export const TrophyMethods = {
     const g = (this._allGames || []).find((x) => x.folder === s.folder);
     // (its own icon, not its banner in the list: the game's icon, an account game's own
     // (Steam's logo of it...), its trophy list's own picture, else what its row shows)
-    const icon = g && g.icon ? assetUrl(g.icon) : s.gameIcon ? assetUrl(s.gameIcon) : s.icon && !(g && g.trophy) && !isAcct(s.folder) ? assetUrl(s.icon) : it.icon.art;
+    const icon = s._part && s.icon ? assetUrl(s.icon) : g && g.icon ? assetUrl(g.icon) : s.gameIcon ? assetUrl(s.gameIcon) : s.icon && !(g && g.trophy) && !isAcct(s.folder) ? assetUrl(s.icon) : it.icon.art;
     this.overlay = this.trophyInfo;
     this.trophyInfo.openGame({ icon: icon || "./assets/icons/system/default_game.png", title: it.title, pct: setProgress(s), won: won.length, total: list.length, counts,
       updated: last ? this._fmtDateTime(new Date(last * 1000)) : "", details: (g && g.description) || "" }, () => { this.overlay = null; });
@@ -560,9 +648,13 @@ export class TrophySync {
   }
   progress(done, total) {
     if (!this.el) return;
-    const pct = total ? Math.max(0, Math.min(100, Math.floor(done * 100 / total))) : 0;
-    if (pct < (this.pct || 0)) return;
-    this.pct = pct;
+    // (100% only once it's ready -- the lists back and taken --: until then 99% at most, whatever the
+    // count says; more found to do meanwhile can't make it stand at 100%)
+    const pct = total ? Math.max(0, Math.min(this.ready ? 100 : 99, Math.floor(done * 100 / total))) : 0;
+    // (never back, but for more to do than it knew of: the PlayStation versions to look for, found
+    // while the games were read -- then it shows how far it really is, instead of standing at 100%)
+    if (pct < (this.pct || 0) && !(total > (this.total || 0))) return;
+    this.pct = pct; this.total = Math.max(total || 0, this.total || 0);
     this.el.querySelector(".tsync-fill").style.width = `${pct}%`;
     this.el.querySelector(".tsync-pct").textContent = `${pct}%`;
   }

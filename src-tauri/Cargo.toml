@@ -1,10 +1,10 @@
 [package]
 name = "ps3xmb"
-version = "2.0.0"
+version = "2.1.0"
 description = "MaXMB"
 authors = ["Maxi"]
 edition = "2021"
-rust-version = "1.77"
+rust-version = "1.92"
 
 # The library crate holds all logic; main.rs is a thin shim that calls run().
 # The name here is what main.rs imports: `ps3xmb_lib::run()`.
@@ -18,9 +18,12 @@ tauri-build = { version = "2", features = [] }
 [dependencies]
 # `protocol-asset` lets the webview load local game art/music/video off disk
 # via convertFileSrc (see tauri.conf.json assetProtocol + CSP).
-tauri = { version = "2.1", features = ["protocol-asset", "unstable"] }
-tauri-plugin-dialog = "2"
-tauri-plugin-autostart = "2"
+# (2.13 at least: before it, every AppHandle copy shared a count between threads with no atomics --
+# tauri-runtime-wry's Context holding tao's EventLoopWindowTarget -- and long runs with many threads
+# corrupted the heap; tauri-runtime-wry 2.13.0, tauri-apps/tauri #15411)
+tauri = { version = "2.13", features = ["protocol-asset", "unstable"] }
+tauri-plugin-dialog = "2.9"
+tauri-plugin-autostart = "2.7"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
 lofty = "0.21"
@@ -29,10 +32,19 @@ png = "0.17"
 # small copies of photos and song covers for lists and grids (src/thumbs.rs):
 # JPEGs decoded already shrunk (DCT scaling), the other kinds through `image`
 jpeg-decoder = { version = "0.3", default-features = false }
-image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff"] }
+image = { version = "0.25", default-features = false, features = ["png", "jpeg", "gif", "webp", "bmp", "tiff", "ico"] }
 flate2 = "1"
 zip = { version = "2", default-features = false, features = ["deflate-miniz"] }
 chrono = { version = "0.4.45", default-features = false, features = ["clock", "std"] }
+# GOG Galaxy's own records of the trophies won (gameplay.db) and of its games (galaxy-2.0.db),
+# read straight from this computer (src/trophies/launchers.rs): SQLite, built in
+rusqlite = { version = "0.32", features = ["bundled"] }
+# PS4 games' trophy lists (their TROPHY.TRP's ESFM, AES-128-CBC with the public retail key) and
+# PS5 games kept in a ZArchive (.zar, Zstandard blocks): src/trophies/psports.rs
+aes = "0.8"
+ruzstd = "0.7"
+# Xbox 360 recompilations' lists: the SPA inside the game's default.xex (LZX-compressed): src/trophies/x360ports.rs
+lzxd = "0.2"
 
 [profile.release]
 # (a part of the system failing -- the pop-up, a sync, a download -- ends only that part, written

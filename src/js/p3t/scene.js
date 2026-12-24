@@ -389,7 +389,11 @@ export class Scene {
             animsOf(a.data.model != null ? this.data.models[a.data.model] : undefined).forEach((anim, i) => {
                 const t = (a.animTimes[i] ?? 0) + dt * (a.animSpeeds[i] ?? a.animSpeeds[0] ?? 1);
                 // (Within a millisecond of its end it's at its end: its length is stored rounded down.)
-                a.animTimes[i] = t > anim.duration + 0.001 && anim.duration > 0 ? t % anim.duration : t;
+                // It loops between the start and end its theme gives (PlayStation All-Stars' Drake: its
+                // second energy wave is 5.03 s long, looped at 4.37 s, where it's as at its start).
+                const end = anim.end > 0 && anim.end < anim.duration ? anim.end : anim.duration;
+                const start = anim.start > 0 && anim.start < end ? anim.start : 0;
+                a.animTimes[i] = t > end + 0.001 && end > start ? start + (t - start) % (end - start) : t;
             });
         }
         for (const l of this.lights)

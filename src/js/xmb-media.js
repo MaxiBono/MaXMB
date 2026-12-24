@@ -1,6 +1,6 @@
 // XMB: media (the Xmb class's methods, from xmb.js; put on its prototype there)
 import { FIXED_ITEMS, FORMAT_NAMES, MEDIA_MODES, discographyOrder, fmtDurClock, fmtSize, fmtTime, winPath } from "./xmb-shared.js";
-import { assetUrl, bumpAsset, call, cmpBase, cmpNatural, cmpText, noExt, thumbUrl } from "./api.js";
+import { assetUrl, bumpAsset, call, cmpBase, cmpNatural, cmpText, logLine, noExt, thumbUrl } from "./api.js";
 import { docThumb, isDocPath } from "./docs.js";
 import { sysUrl } from "./themes.js";
 
@@ -11,7 +11,21 @@ export const MediaMethods = {
   // reading it again can be skipped while nothing changed
   async _takeMediaFingerprints(ids) {
     const fp = (this._mediaFp ||= {});
-    await Promise.all(ids.map(async (id) => { try { fp[id] = await call("media_fingerprint", { kind: id }); } catch (e) { fp[id] = null; } }));
+    // (Square's sort: only the app's own folder, see _cycleMediaMode)
+    const quick = !!this._quickMedia;
+    await Promise.all(ids.map(async (id) => { try { fp[id] = await call("media_fingerprint", quick ? { kind: id, quick } : { kind: id }); } catch (e) { fp[id] = null; } }));
+  },
+  // A library's list (list_media). With Square's sort (_quickMedia) the list read last is used again
+  // while the app's folder for it is the same (its fingerprint), else only that folder is read: the
+  // source folders aren't walked for new files, as the Game column's Square only looks at its folders.
+  async _listMedia(kind) {
+    const quick = !!this._quickMedia;
+    const fp = (this._mediaFp || {})[kind] || null;
+    const last = (this._mediaLists ||= {})[kind];
+    if (quick && fp && last && last.fp === fp) return last.media;
+    const media = await call("list_media", quick ? { kind, quick } : { kind });
+    this._mediaLists[kind] = { fp, media };
+    return media;
   },
   // force: build them again even when the same files are listed (their
   // pictures changed: covers read again)
@@ -38,14 +52,13 @@ export const MediaMethods = {
   // hand) show up when their column is opened, without a restart.
   _liveRefresh(id) {
     if (String(id).startsWith("sec:")) { this._liveRefreshSection(id); return; }
-    if (!["game", "music", "photo", "video"].includes(id) || this._inGame) return;
+    // (not the games: they're read at the start, and when Sort By or Group Content is changed: _refreshGameColumn)
+    if (!["music", "photo", "video"].includes(id) || this._inGame) return;
     const now = Date.now(); this._liveAt ||= {};
     if (now - (this._liveAt[id] || 0) < 8000) return;
     this._liveAt[id] = now;
     setTimeout(async () => {
       if (this.columns[this.selCat]?.id !== id) return;
-      // (new games show with their own icon: their art online only comes with Game Recognition)
-      if (id === "game") { this._refreshGameColumn(); return; }
       // the whole list is read and built again only when the library's
       // fingerprint changed (files added, removed, renamed or changed): with a
       // big library that's a lot of work (and memory to clean up afterwards)
@@ -261,6 +274,7 @@ export const MediaMethods = {
     const modes = MEDIA_MODES[kind];
     const cfg = modes.find((x) => x.id === this._mediaMode(kind)) || modes[0];
     const byTitle = (a, b) => cmpNatural(String(a.title || ""), String(b.title || ""));
+    const byNewest = (a, b) => ((b.media?.modified || 0) - (a.media?.modified || 0)) || byTitle(a, b);
     if (cfg.id === "all") return [...entries].sort(byTitle);   // "All" = alphabetical
     if (cfg.flat) return [...entries].sort((a, b) =>
       cmpText(String(a.title || ""), String(b.title || "")));
@@ -287,6 +301,12 @@ export const MediaMethods = {
         (a.media.disc || 0) - (b.media.disc || 0) ||
         (a.media.track || 0) - (b.media.track || 0) ||
         cmpText(String(a.title || ""), String(b.title || "")));
+      // (a folder's videos and photos by name, numbers by value: "2", "3", "23"; the videos of a
+      // month, the photos of a month or a year, and the Screenshots folder's, newest first, by
+      // their file's date)
+      else if (kind === "video") children = [...items].sort(cfg.id === "month" ? byNewest : byTitle);
+      else if (kind === "photo") children = [...items].sort(cfg.id === "month" || cfg.id === "year"
+        || (cfg.id === "album" && /^screenshots$/i.test(String(name).trim())) ? byNewest : byTitle);
       const n = children.length;
       // folder shows a FOLDER graphic with the first item's thumbnail inside it
       const firstArt = children[0] && children[0].icon && children[0].icon.art;
@@ -309,14 +329,14 @@ export const MediaMethods = {
 
   // Section body (songs/photos/videos) for the current sort mode.
   async _mediaSectionItems(kind) {
-    const media = await call("list_media", { kind });
+    const media = await this._listMedia(kind);
     if (!media.length) return [];   // nothing found: nothing shown
     const entries = media.map((m) => this._mediaItemObj(kind, m));
     return this._groupMedia(kind, entries);
   },
 
   async _musicItems() {
-    const media = await call("list_media", { kind: "music" });
+    const media = await this._listMedia("music");
     const entries = media.map((m) => this._mediaItemObj("music", m));
     const trackByPath = Object.fromEntries(entries.map((t) => [t.media.path, t]));
     const playlists = this.user?.playlists || [];
@@ -348,7 +368,7 @@ export const MediaMethods = {
   // Image playlists: mirror the music playlists: a "Create Playlist" action
   // plus each saved playlist as a drill of its photos, led by "Play Slideshow".
   async _photoPlaylistItems() {
-    const media = await call("list_media", { kind: "photo" });
+    const media = await this._listMedia("photo");
     const byPath = Object.fromEntries(media.map((m) => [m.path, m]));
     const playlists = this.user?.photoPlaylists || [];
     return [
@@ -478,14 +498,21 @@ export const MediaMethods = {
     const todo = tracks.filter((t) => t && t.path && this._needsDecode(t.path) && !this._decoded[t.path]);
     this._preloadTotal = todo.length;
     this._refreshDetail(this.root.clientWidth, this.root.clientHeight);
+    // (asked for: songs are decoded by themselves again, after Delete Cache had stopped it)
+    this._noAutoDecode = false;
+    const now = {};
     for (const t of todo) {
       try {
         const wav = await call("decode_audio", { path: t.path });
-        if (wav) this._decoded[t.path] = wav;
+        if (wav) { this._decoded[t.path] = wav; now[t.path] = wav; }
       } catch (e) { /* leave undecoded; player will show the error at play time */ }
       this._preloadDone++;
       this._refreshDetail(this.root.clientWidth, this.root.clientHeight);
     }
+    // (the background music playing: its songs just decoded play from their WAVs from now on,
+    // the song playing going on)
+    const m = this._bgUseDecoded(now);
+    if (m) logLine("info", `Preload All Songs: ${m} of the background music's songs play from their decoded WAVs from now on.`);
     this._preloadState = "done";
     this.audio.play("enter", 0.4);
     this._refreshDetail(this.root.clientWidth, this.root.clientHeight);
@@ -569,7 +596,8 @@ export const MediaMethods = {
       this.listPicker.close(); this.overlay = null;
       this.user.bgMusic = JSON.parse(choice.id);
       this._persistUser();
-      this._applyBgMusic();
+      // (the background music box shows what plays now -- the same song chosen again too --)
+      Promise.resolve(this._applyBgMusic()).then(() => this.bgmBox && this.bgmBox.note("song"));
     }, () => { this.listPicker.close(); this.overlay = null; });
     this.listPicker.i = startIdx; this.listPicker._upd();
   },
@@ -584,7 +612,7 @@ export const MediaMethods = {
         this.textForm.close();
         const items = tracks.map((t) => ({ label: t.title || t.name, id: t.path, sub: this._mediaSub("music", t), thumb: t.cover ? thumbUrl(t.cover) : null }));
         this.overlay = this.listPicker;
-        this.listPicker.open({ title: `${name}: pick songs`, items, multi: true, grid: true, submit: "Save Playlist" }, (chosen) => {
+        this.listPicker.open({ title: `${name}: pick songs`, items, multi: true, grid: true, submit: "Save Playlist", flat: this._secFlatOf("music") }, (chosen) => {
           this.listPicker.close(); this.overlay = null;
           if (chosen.length) {
             (this.user.playlists ||= []).push({ name, tracks: chosen });
@@ -605,7 +633,7 @@ export const MediaMethods = {
     if (!avail.length) return;
     const items = avail.map((t) => ({ label: t.title || t.name, id: t.path, sub: this._mediaSub("music", t), thumb: t.cover ? thumbUrl(t.cover) : null }));
     this.overlay = this.listPicker;
-    this.listPicker.open({ title: `${name}: add songs`, items, multi: true, grid: true, submit: "Add Selected" }, (chosen) => {
+    this.listPicker.open({ title: `${name}: add songs`, items, multi: true, grid: true, submit: "Add Selected", flat: this._secFlatOf("music") }, (chosen) => {
       this.listPicker.close(); this.overlay = null;
       if (chosen && chosen.length) { pl.tracks = [...pl.tracks, ...chosen]; this._persistUser(); }
       this._rebuildAndStay();
@@ -621,7 +649,7 @@ export const MediaMethods = {
     const items = pl.tracks.map((path) => ({ label: (byPath[path]?.title) || (byPath[path]?.name) || path.split(/[\\/]/).pop(), id: path, sub: byPath[path] ? this._mediaSub("music", byPath[path]) : "", thumb: byPath[path]?.cover ? thumbUrl(byPath[path].cover) : null }));
     if (!items.length) return;
     this.overlay = this.listPicker;
-    this.listPicker.open({ title: `${name}: remove songs`, items, multi: true, grid: true, submit: "Remove Selected" }, (chosen) => {
+    this.listPicker.open({ title: `${name}: remove songs`, items, multi: true, grid: true, submit: "Remove Selected", flat: this._secFlatOf("music") }, (chosen) => {
       this.listPicker.close(); this.overlay = null;
       if (chosen && chosen.length) { const rm = new Set(chosen); pl.tracks = pl.tracks.filter((p) => !rm.has(p)); this._persistUser(); }
       this._rebuildAndStay();
@@ -638,7 +666,7 @@ export const MediaMethods = {
         this.textForm.close();
         const items = photos.map((p) => ({ label: noExt(p.title || p.name), id: p.path, sub: this._mediaSub("photo", p), thumb: thumbUrl(p.path) }));
         this.overlay = this.listPicker;
-        this.listPicker.open({ title: `${name}: pick photos`, items, multi: true, grid: true, submit: "Save Playlist" }, (chosen) => {
+        this.listPicker.open({ title: `${name}: pick photos`, items, multi: true, grid: true, submit: "Save Playlist", flat: this._secFlatOf("photo") }, (chosen) => {
           this.listPicker.close(); this.overlay = null;
           if (chosen.length) {
             (this.user.photoPlaylists ||= []).push({ name, photos: chosen });
@@ -699,7 +727,20 @@ export const MediaMethods = {
     // resolve a track to its playable URL: preloaded/decoded WAV if we have one
     // (so unsupported formats play in the background too), else the raw file.
     const play = (p) => assetUrl((this._decoded && this._decoded[p]) || p);
-    if (mode === "song") { const p = typeof bm === "string" ? bm : bm.path; this.audio.setMusic(play(p), 0.4); return; }
+    if (mode === "song") {
+      const p = typeof bm === "string" ? bm : bm.path;
+      // (a song the webview can't play: its WAV decoded before, else decoded now -- one song, played
+      // over and over: nothing to skip to, it starts once its WAV is there)
+      if (this._needsDecode(p) && !(this._decoded && this._decoded[p])) {
+        await this._findDecoded([p]);
+        if (!(this._decoded && this._decoded[p]) && !this._noAutoDecode) { try { const w = await call("decode_audio", { path: p }); if (w) (this._decoded ||= {})[p] = w; } catch (e) {} }
+        if (key !== this._bgKey) return;
+      }
+      this.audio.setMusic(play(p), 0.4);
+      // (the song's details, for the background music box: bgmbox.js)
+      call("list_media", { kind: "music" }).then((media) => { const m = (media || []).find((x) => x.path === p); this._bgMeta = new Map([[play(p), m || { path: p }]]); this.bgmBox && this.bgmBox.refresh(); }).catch(() => {});
+      return;
+    }
     const media = await call("list_media", { kind: "music" });
     const known = new Set(media.map((m) => m.path));
     let paths = [];
@@ -749,7 +790,78 @@ export const MediaMethods = {
       }
       shuffle = false;
     }
+    // (each song's details by the address it's played from, for the background music box: bgmbox.js)
+    const byPath = new Map(media.map((m) => [m.path, m]));
+    this._bgMeta = new Map(paths.map((p) => [play(p), byPath.get(p) || { path: p }]));
+    // (a song the webview can't play: its WAV, decoded now if it isn't yet -- see audio.js)
+    this.audio.decodeFor = (u, ms) => this._bgDecode(u, ms);
+    // (the songs coming up: their WAVs decoded before, looked for -- never decoded -- so they're
+    // loaded beforehand from them)
+    this.audio.wavFor = (u) => this._bgKnownWav(u);
     this.audio.setBgQueue(paths.map(play), { shuffle, volume: 0.4 });
+    // (the WAVs already decoded before -- kept in the system's directory, or still in Temp --: the
+    // songs play from them, also after a restart; looked for without holding the music up)
+    this._findDecoded(paths);
+  },
+  // These songs' WAVs decoded before (once each this session): the background music plays them
+  // from there from now on, the Music Player too.
+  async _findDecoded(paths) {
+    const seen = (this._decChecked ||= new Set());
+    const ask = [...new Set(paths)].filter((p) => p && this._needsDecode(p) && !(this._decoded && this._decoded[p]) && !seen.has(p));
+    if (!ask.length) return;
+    for (const p of ask) seen.add(p);
+    let got = [];
+    try { got = await call("decoded_known", { paths: ask }) || []; } catch (e) { return; }
+    const found = {};
+    ask.forEach((p, i) => { if (got[i]) found[p] = got[i]; });
+    const n = Object.keys(found).length;
+    if (!n) return;
+    Object.assign((this._decoded ||= {}), found);
+    const m = this._bgUseDecoded(found);
+    logLine("info", `Background music: ${n} song${n !== 1 ? "s" : ""} in formats the webview can't play found already decoded${m ? ", played from their WAVs" : ""}.`);
+  },
+  // A background song's WAV (a format the webview can't play: WMA, ATRAC, DSD): a promise of its
+  // address (decoded now if it isn't yet, within limitMs: not done by then, stopped and what it had
+  // made deleted, null), or null (another format). After the decoded songs were
+  // deleted (Delete Cache), only one already there: nothing's decoded again by itself until
+  // Preload All Songs.
+  _bgDecode(url, limitMs) {
+    const meta = this._bgMeta && this._bgMeta.get(url), p = meta && meta.path;
+    if (!p || !this._needsDecode(p)) return null;
+    const ready = (this._decoded && this._decoded[p]) ? Promise.resolve(this._decoded[p])
+      : this._noAutoDecode ? call("decoded_known", { paths: [p] }).then((r) => (r && r[0]) || null)
+      : call("decode_audio", { path: p, limitMs });
+    return ready.then((wav) => {
+      if (!wav) return null;
+      (this._decoded ||= {})[p] = wav;
+      const u = assetUrl(wav);
+      if (this._bgMeta && !this._bgMeta.has(u)) this._bgMeta.set(u, meta);
+      return u;
+    }).catch(() => null);
+  },
+  // A background song's WAV decoded before (looked for once a session, never decoded here): a
+  // promise of its address, or null (another format).
+  _bgKnownWav(url) {
+    const meta = this._bgMeta && this._bgMeta.get(url), p = meta && meta.path;
+    if (!p || !this._needsDecode(p)) return null;
+    return this._findDecoded([p]).then(() => {
+      const wav = this._decoded && this._decoded[p]; if (!wav) return null;
+      const u = assetUrl(wav);
+      if (this._bgMeta && !this._bgMeta.has(u)) this._bgMeta.set(u, meta);
+      return u;
+    });
+  },
+  // Songs now decoded ({ path: WAV }): the background music's queue plays them from their WAVs
+  // from now on (in place: the song playing goes on). How many of its songs changed.
+  _bgUseDecoded(map) {
+    const byUrl = new Map();
+    for (const [p, wav] of Object.entries(map || {})) {
+      const from = assetUrl(p), to = assetUrl(wav);
+      byUrl.set(from, to);
+      const meta = this._bgMeta && this._bgMeta.get(from);
+      if (meta && !this._bgMeta.has(to)) this._bgMeta.set(to, meta);
+    }
+    return byUrl.size ? this.audio.remapQueue((x) => byUrl.get(x)) : 0;
   },
 
   // ------------------------------------------------------------- media view
@@ -761,7 +873,11 @@ export const MediaMethods = {
     this.musicPlayer.open(tracks, start, (m) => assetUrl(m.path), () => { this.overlay = null; this._refreshMusicAfterDelete(); },
       { onAddToPlaylist: (track) => this._addTrackToPlaylist(track),
         onDeleted: (t) => { (this._musDeleted ||= new Set()).add(t.path); },
-        decodedFor: (t) => (t && this._decoded && this._decoded[t.path]) || null });
+        decodedFor: (t) => (t && this._decoded && this._decoded[t.path]) || null,
+        // (a song coming up in a format the webview can't play: its WAV decoded before, looked for)
+        findDecoded: (t) => (t && t.path && this._needsDecode(t.path)) ? this._findDecoded([t.path]).then(() => (this._decoded && this._decoded[t.path]) || null) : Promise.resolve(null),
+        // (a song it decoded: kept for the rest of the session, the background music's too)
+        onDecoded: (t, wav) => { if (!t || !t.path || !wav) return; (this._decoded ||= {})[t.path] = wav; this._bgUseDecoded({ [t.path]: wav }); } });
   },
 
   // "Add to Playlist" from inside the music player: pick an existing playlist
@@ -874,6 +990,16 @@ export const MediaMethods = {
     // persist the chosen media ordering so it survives a restart
     if (this.user) { this.user.mediaMode = this.mediaMode; this._persistUser(); }
     this.audio.play("enter", 0.4);
-    return Promise.resolve(this._rebuildAndStay()).then(() => this._updateMediaSort(true));
+    // (the Game column: its games looked at again first -- only the Games folder's game folders, no
+    // Game Recognition: scan_library's "folders" --, as Group Content does, so a game folder deleted
+    // or added by hand meanwhile is gone or there, instead of the list read last shown again with
+    // its pictures gone)
+    // (Music / Photo / Video: the same -- the list read last regrouped while the app's folder for it
+    // is the same, else only that folder read, the source folders not walked: _listMedia --)
+    const quickMedia = async () => { this._quickMedia = true; try { await this._rebuildAndStay(); } finally { this._quickMedia = false; } };
+    const regroup = id === "game"
+      ? call("scan_library", { mode: "folders" }).then((g) => { if (Array.isArray(g)) this._lastGames = g; }, () => {}).then(() => this._rebuildAndStay())
+      : quickMedia();
+    return Promise.resolve(regroup).then(() => this._updateMediaSort(true));
   },
 };

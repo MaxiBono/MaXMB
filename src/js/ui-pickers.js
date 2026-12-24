@@ -71,7 +71,7 @@ export class AvatarPicker {
     // (signed in to Steam: its own picture first)
     this.list = (opts && opts.set === "psn") ? [...(opts.steam && _steamAv ? ["steam"] : []), ...PSN_AVATARS]
       : (opts && opts.set === "all") ? ALL_AVATARS : STOCK_AVATARS;
-    this.mode = "avatars";
+    this.mode = "avatars"; this.flat = null;
     this.current = current;              // the avatar currently equipped
     this.items = this.list;
     this.i = Math.max(0, this.list.indexOf(current));
@@ -80,8 +80,9 @@ export class AvatarPicker {
   }
   // generic image chooser (used for Theme background images)
   // covers: { video path: its Change Icon picture }
-  openImages(paths, current, onPick, onCancel, title, covers = {}) {
-    this.onPick = onPick; this.onCancel = onCancel; this.photos = []; this.covers = covers || {};
+  // flat: the section's own icon in the middle of the pictures' loading icon (the Photos folder's: the Photo section's)
+  openImages(paths, current, onPick, onCancel, title, covers = {}, flat = null) {
+    this.onPick = onPick; this.onCancel = onCancel; this.photos = []; this.covers = covers || {}; this.flat = flat;
     this.mode = "images"; this.items = paths; this.current = current;
     this.i = Math.max(0, paths.indexOf(current));
     this.chosen = null; this.act = -1;
@@ -121,8 +122,8 @@ export class AvatarPicker {
         </div>
         <div class="avpick-rule r1"></div>
         <div class="avpick-rule r2"></div>
-        <div class="avpick-scroll"><div class="avpick-grid">${this.items.map((a, i) =>
-          `<div data-i="${i}" class="avpick-cell av-wait${i === this.i ? " sel" : ""}">${this._media(a, "avpick-av")}</div>`).join("")}</div></div>
+        <div class="avpick-scroll"><div class="avpick-grid"${this.flat ? ` style="--sec-flat:url('${String(this.flat).replace(/'/g, "%27")}')"` : ""}>${this.items.map((a, i) =>
+          `<div data-i="${i}" class="avpick-cell av-wait${this.flat ? " pg-wait" : ""}${i === this.i ? " sel" : ""}">${this._media(a, "avpick-av")}${this.flat ? `<i class="pg-flat"></i>` : ""}</div>`).join("")}</div></div>
         <div class="avpick-actions">
           <button class="form-cancel">Cancel</button>
           ${altLabel ? `<button class="form-alt">${esc(altLabel)}</button>` : ""}
@@ -276,16 +277,17 @@ export class PhotoGrid {
 // option glowing, and an X Enter / O Back footer.
 export class Confirm {
   constructor(audio) { this.audio = audio; this.el = document.getElementById("form"); }
-  // opts: [{ label, id }]
-  open(title, opts, onDone, onCancel) {
-    this.title = title; this.opts = opts; this.i = 0; this.onDone = onDone; this.onCancel = onCancel;
+  // opts: [{ label, id }]; more: { warn, after } -- a warning in yellow under the message (as the
+  // preloads' warning), then a last line ("Proceed?")
+  open(title, opts, onDone, onCancel, more = null) {
+    this.title = title; this.opts = opts; this.i = 0; this.onDone = onDone; this.onCancel = onCancel; this.more = more || {};
     this._render();
   }
   close() { this.el.className = "form"; this.el.innerHTML = ""; document.body.classList.remove("menu-open"); }
   _render() {
     this.el.className = "form show"; document.body.classList.add("menu-open");
     this.el.innerHTML = `<div class="confirm">
-      <div class="confirm-title">${esc(this.title)}</div>
+      <div class="confirm-title">${esc(this.title)}${this.more.warn ? `<span class="confirm-warn">${esc(this.more.warn)}</span>` : ""}${this.more.after ? `<span class="confirm-after">${esc(this.more.after)}</span>` : ""}</div>
       <div class="confirm-opts">${this.opts.map((o, i) =>
         `<button class="confirm-opt${i === this.i ? " sel" : ""}" data-i="${i}">${esc(o.label)}</button>`).join("")}</div>
     </div>
@@ -332,6 +334,8 @@ export class ListPicker {
     this.submit = opts.submit || (this.multi ? "Save" : "Select");
     this.onDone = onDone; this.onCancel = onCancel;
     this.onSquare = opts.onSquare || null;   // Square cycles a mode, if provided
+    // (a grid of the computer's pictures: the section's own icon in the middle of their loading icon)
+    this.flat = opts.flat || null;
     this._render();
   }
   // Replace the list contents (and optionally the title) in place, keeping the
@@ -361,10 +365,14 @@ export class ListPicker {
   _renderGrid() {
     this.el.className = "form show avpick photogrid lpgrid"; document.body.classList.add("menu-open");
     const chk = (it) => this.multi ? `<img class="lpg-check" src="./assets/icons/system/${this.checked.has(it.id) ? "checkbox_on" : "checkbox_off"}.png" alt="">` : "";
+    // (a picture not drawn yet: the loading icon, the section's icon in its middle, as in the Photo
+    // Gallery -- never the webview's broken picture sign, nor an empty square --)
+    const fl = this.flat ? ` style="--sec-flat:url('${String(this.flat).replace(/'/g, "%27")}')"` : "";
+    const waits = (it) => !it.fontUrl && it.thumb && !it.video;
     this.el.innerHTML = `<div class="avpick-title">${esc(this.title)}</div>
       <div class="avpick-panel">
-        <div class="avpick-scroll"><div class="avpick-grid pg-grid">${this.items.map((it, i) =>
-          `<div data-i="${i}" class="avpick-cell lpg-cell${i === this.i ? " sel" : ""}">${this._thumb(it)}${chk(it)}<div class="lpg-label">${esc(it.label)}</div></div>`).join("")}</div></div>
+        <div class="avpick-scroll"><div class="avpick-grid pg-grid"${fl}>${this.items.map((it, i) =>
+          `<div data-i="${i}" class="avpick-cell lpg-cell${waits(it) ? " av-wait" : ""}${i === this.i ? " sel" : ""}">${this._thumb(it)}${waits(it) && this.flat ? `<i class="pg-flat"></i>` : ""}${chk(it)}<div class="lpg-label">${esc(it.label)}</div></div>`).join("")}</div></div>
         <div class="avpick-actions">
           <button class="form-cancel">Cancel</button>
           <button class="form-ok">${esc(this.submit)}</button></div>

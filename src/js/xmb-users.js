@@ -2,7 +2,7 @@
 import { Keybinds } from "./keybinds.js";
 import { MEDIA_MODES, NAME_LIMIT, __set_PLAYER_OWN, USER_SETTING_KEYS, applyIconColorVar, itemIcon } from "./xmb-shared.js";
 import { STOCK_AVATARS, VIRTUAL_KB, avatarSrc, isStockAvatar } from "./ui.js";
-import { assetUrl, call } from "./api.js";
+import { assetUrl, call, logLine } from "./api.js";
 import { isVideoPath } from "./chroma.js";
 
 export const UserMethods = {
@@ -64,7 +64,9 @@ export const UserMethods = {
     __set_PLAYER_OWN(user.theme?.iconColorAll === false); applyIconColorVar(this._pickHex(user.theme));
     this._applyIconStyle(); this._rememberIconStyle();
     this._applyTextLook();
+    const tTheme = performance.now();
     await this._applyThemes(false, true);
+    logLine("info", `signed in: the user's look put in, ${Math.round(performance.now() - tTheme)} ms`);
     this._applyWallpaper();
     this._restartRotation();
     this._bootLookSave();
@@ -247,7 +249,7 @@ export const UserMethods = {
       }, () => { this.overlay = this.iconChooser; onCancel(); });
     };
     this.overlay = this.iconChooser;
-    this.iconChooser.open({ presets: STOCK_AVATARS, current: user.avatar, photos: { modes, build, playlists } }, async (ref) => {
+    this.iconChooser.open({ presets: STOCK_AVATARS, current: user.avatar, photos: { modes, build, playlists, flat: this._secFlatOf("photo") } }, async (ref) => {
       this.iconChooser.close(); this.overlay = null;
       const u = { ...user, avatar: ref };
       await call("save_user", { user: u });

@@ -14,7 +14,17 @@
 //!   Steam emulators keep (offline copies: Goldberg / GSE, CODEX, RUNE,
 //!   SKIDROW...), or with a Steam Web API key from the Steam account.
 //! - Epic Games, GOG: their stores' achievement lists, with the account
-//!   signed in under Linked Accounts.
+//!   signed in under Linked Accounts; a GOG game GOG Galaxy has a record of
+//!   on this computer: that record (trophies/launchers.rs), read the moment
+//!   GOG Galaxy writes it.
+//! - Games Ubisoft Connect or the EA app installed or played: their own
+//!   records on this computer (trophies/launchers.rs); offline copies played
+//!   with Ubisoft Connect's, GOG Galaxy's or Epic Games' emulators: their
+//!   files (trophies/emus.rs); games with XLiveLessNess, MarkerPatch,
+//!   MadnessPatch, Link's Awakening DX HD (trophies/patches.rs).
+//! - PS4 games (ShadPS4), PS5 games (KytyPS5) and Xbox 360 games (Xenia),
+//!   started by their emulators' shortcuts: the files those emulators keep
+//!   (trophies/local.rs, psports.rs); PS3 and PS4 games' PC ports (Recomp).
 //! - Any other game: RetroAchievements, matched by name with the games
 //!   played on the RetroAchievements account.
 //!
@@ -25,9 +35,12 @@
 //! Trophies of stores without grades get one from how many players have
 //! them (PS3 trophies' typical share by grade): under 8 % Gold, under 17 %
 //! Silver, otherwise Bronze. Their games get a Platinum ("<Game> Platinum
-//! Trophy"), won with the last of the others.
+//! Trophy"), won with the last of the others. A PC game that also came out on
+//! PlayStation takes that version's Platinum and its equivalent trophies'
+//! grades (trophies/exophase.rs); a RetroAchievements game's Platinum has its
+//! Completed award's picture (the game's own picture there).
 //!
-//! Lists and pictures are kept in content\data\cache\trophies, so they're
+//! Lists and pictures are kept in content\Data\cache\trophies, so they're
 //! there offline too. While a game runs its trophies are watched: a newly
 //! won one shows its pop-up (trophypop.rs).
 
@@ -93,7 +106,51 @@ pub struct TrophySet {
     /// an account game's own icon, as it would be in the system (Steam's logo, else its header;
     /// another store's picture): its Information shows it, where its row shows its banner (`icon`)
     pub game_icon: String,
+    /// a collection's games (one port, several games, each its own list: trophies/psports.rs): each
+    /// one's trophies are the ones whose ID starts with "<its id>:"; Trophy Collection shows each as
+    /// a game of its own
+    pub parts: Vec<SetPart>,
+    /// the name its PlayStation version was matched by (trophies/exophase.rs): its list renamed since
+    /// (Change Trophy List), that match kept while the new name finds none
+    pub ps_title: String,
+    /// the name its PlayStation version is looked for by (trophies/exophase.rs): a game told by its own
+    /// IDs or files, the name its store gives it (renamed in the system or not); one told by its name,
+    /// its Trophy List's name; empty: its title (lists kept before this was kept)
+    pub ps_name: String,
+    /// its sets that can be turned Off one by one (Game Settings > Trophies): a RetroAchievements
+    /// game's subsets, a collection's games (two or more); none: the game's Trophies On / Off only
+    pub groups: Vec<SetGroup>,
 }
+
+/// One of a list's sets (see TrophySet groups): its trophies (a subset's IDs; a collection's game:
+/// the ones whose ID starts with "<id>:", `part`), and whether it's turned Off (game.json
+/// "trophySetsOff": its id there).
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SetGroup { pub id: String, pub title: String, pub trophies: Vec<String>, pub part: bool, pub off: bool }
+
+/// A list as shown (Trophy Collection, the level, the pop-ups): its sets turned Off (Game Settings >
+/// Trophies) left out -- their trophies stay in the kept list and the record, so turned On again,
+/// they're back as they were --; each set told whether it's Off (the menu shows it).
+pub(crate) fn visible(mut s: TrophySet) -> TrophySet {
+    // (a collection's list kept before its games were sets: they are)
+    if s.groups.is_empty() && s.parts.len() >= 2 { s.groups = s.parts.iter().map(|p| SetGroup { id: p.id.clone(), title: p.title.clone(), part: true, ..Default::default() }).collect(); }
+    if s.groups.is_empty() || is_acct(&s.folder) { return s; }
+    let off: HashSet<String> = meta_of(Path::new(&s.folder))["trophySetsOff"].as_array().into_iter().flatten()
+        .filter_map(|v| v.as_str().map(str::to_string)).collect();
+    for g in s.groups.iter_mut() { g.off = off.contains(&g.id); }
+    if off.is_empty() { return s; }
+    let gone: Vec<SetGroup> = s.groups.iter().filter(|g| g.off).cloned().collect();
+    let out = |t: &Trophy| gone.iter().any(|g| if g.part { t.id.starts_with(&format!("{}:", g.id)) } else { g.trophies.contains(&t.id) });
+    s.trophies.retain(|t| !out(t));
+    s.parts.retain(|p| !off.contains(&p.id));
+    s
+}
+
+/// One of a collection's games: its part of the set's trophies, its title, its list's picture.
+#[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
+#[serde(rename_all = "camelCase", default)]
+pub struct SetPart { pub id: String, pub title: String, pub icon: String }
 
 #[derive(Deserialize, Clone, Debug)]
 pub struct GameRef {
@@ -256,16 +313,22 @@ pub fn grade_for(pct: Option<f32>) -> &'static str {
 }
 
 /// The Platinum added to a game of another store: won once every other
-/// trophy is (on the day of the last one).
+/// trophy is (on the day of the last one). A RetroAchievements game's has the picture of its
+/// Completed award there (the game's own picture, `src`). (A PC game with a PlayStation version:
+/// that version's Platinum, trophies/exophase.rs.)
 fn plat_text(title: &str) -> (String, String) { (format!("{title} Platinum Trophy"), format!("Unlock all {title} trophies")) }
+/// A RetroAchievements game's picture (its Completed award's): media.retroachievements.org/Images/...
+fn is_ra_mastery(src: &str) -> bool { src.starts_with("https://media.retroachievements.org/Images/") }
 /// A kept list given its game's name as it is now: the list's own, and the added Platinum's name
-/// and description, which are made of it (a game renamed in the system since the list was kept).
+/// and description, which are made of it (a game renamed in the system since the list was kept;
+/// a PlayStation version's Platinum stays its own).
 fn retitle(s: &mut TrophySet, title: &str) {
     s.title = title.to_string();
-    let (name, desc) = plat_text(title);
-    for t in s.trophies.iter_mut().filter(|t| t.auto_plat) { t.name = name.clone(); t.desc = desc.clone(); }
+    for t in s.trophies.iter_mut().filter(|t| t.auto_plat && !exophase::is_ps_plat(t)) { let (name, desc) = plat_text(title); t.name = name; t.desc = desc; }
 }
 fn add_platinum(title: &str, list: &mut Vec<Trophy>) {
+    // (a RetroAchievements game's Completed award picture, given with its list: kept)
+    let src = list.iter().find(|t| t.auto_plat && is_ra_mastery(&t.src)).map(|t| t.src.clone()).unwrap_or_default();
     list.retain(|t| !t.auto_plat);
     if list.is_empty() || list.iter().any(|t| t.grade == "P") { return; }
     // (the game's own trophies: an add-on's aren't needed for it)
@@ -274,7 +337,7 @@ fn add_platinum(title: &str, list: &mut Vec<Trophy>) {
     let (name, desc) = plat_text(title);
     list.insert(0, Trophy {
         id: "__platinum".into(), name, desc,
-        grade: "P".into(), hidden: false, earned: if all { last } else { None }, icon: String::new(), src: String::new(),
+        grade: "P".into(), hidden: false, earned: if all { last } else { None }, icon: String::new(), src,
         pct: None, auto_plat: true, addon: false
     });
 }
@@ -286,6 +349,28 @@ fn fnv(s: &str) -> String {
 }
 fn safe(s: &str) -> String { s.chars().filter(|c| c.is_ascii_alphanumeric() || *c == '-' || *c == '_').collect() }
 
+/// How an emulated game is looked for on RetroAchievements (stores.rs RaHint): the console the system
+/// recognized it as -- its emulator shortcut's program is DuckStation, PCSX2 or PPSSPP and its console
+/// is that one's --, or else the one it's labelled with (changed by hand, another emulator).
+fn ra_hint(meta: &Value, folder: &Path, launch: &str) -> RaHint {
+    let console = meta["console"].as_str().unwrap_or("");
+    let label = ra_console_id(console);
+    let launch = if launch.is_empty() { meta["launch"].as_str().unwrap_or("") } else { launch };
+    let emu = launch.to_lowercase().ends_with(".lnk").then(|| fs::read(folder.join(launch)).ok()).flatten()
+        .and_then(|b| crate::gamesrc::parse_lnk(&b)).and_then(|s| s.target).and_then(|t| crate::emu::emu_of(Path::new(&t)));
+    match emu { Some(e) if e.console() == console && label.is_some() => RaHint { sure: label, label }, _ => RaHint { sure: None, label } }
+}
+/// Whether a game's Title ID is a PS3 game's: BLUS30001 / BCES00001 (a disc), NPUB30001 / NPEA00001 /
+/// NPIA00010 (the PlayStation Store's PS3 games: NP, the region, then A or B). A PSP, PS2 or PS1 game
+/// found by its own files has one of its own too (ULUS10160, NPUH10001, SLUS20001...): its trophies
+/// are never an RPCS3 game's -- GTA: Vice City Stories (PSP) was given the only RPCS3 game's list,
+/// Uncharted 2's, with its trophies won.
+pub(crate) fn ps3_title_id(meta: &Value) -> bool {
+    meta["titleId"].as_str().map(|t| {
+        let u = t.trim().to_uppercase(); let b = u.as_bytes();
+        b.len() >= 4 && (b[0] == b'B' || (u.starts_with("NP") && matches!(b[3], b'A' | b'B')))
+    }).unwrap_or(false)
+}
 fn meta_of(folder: &Path) -> Value {
     fs::read_to_string(folder.join("game.json")).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or(Value::Null)
 }
@@ -296,7 +381,8 @@ fn meta_of(folder: &Path) -> Value {
 /// (RaGame: a game of this computer found on RetroAchievements by its name, with the game's
 /// RetroAchievements ID, so it's still read after the game is renamed; Ra: an account game's,
 /// its ID in its folder's name -- or one kept by an older version, read by its name)
-enum Src { Rpcs3(PathBuf), Steam(String, Vec<PathBuf>), Epic(String), Gog(String, Vec<PathBuf>), Ra, RaGame(u64) }
+/// (Local: a game whose trophies another emulator keeps in files here, trophies/local.rs)
+enum Src { Rpcs3(PathBuf), Steam(String, Vec<PathBuf>), Epic(String), Gog(String, Vec<PathBuf>), Ra, RaGame(u64), Local(Local) }
 
 /// The folders the game's own files are in (its install folder, its program's folder).
 fn game_dirs(meta: &Value, folder: &Path, launch: &str) -> Vec<PathBuf> {
@@ -326,18 +412,21 @@ fn store_link(folder: &Path, meta: &Value, launch: &str) -> Option<String> {
 }
 /// The ways to look a game up by its name (the stores; the tests give their own).
 pub struct Lookups<'a> {
-    pub ra_has: &'a dyn Fn(&str) -> Option<u64>,
+    pub ra_has: &'a dyn Fn(&str, &RaHint) -> Option<u64>,
     pub steam_find: &'a dyn Fn(&str) -> Option<String>,
+    /// whether Steam has a list of a game's achievements (None: not known)
+    pub steam_list: &'a dyn Fn(&str) -> Option<bool>,
 }
 fn source_of(app: &AppHandle, acc: &Accounts, g: &GameRef, online: bool) -> Option<Src> {
     // an Epic Games copy without its .mancpn (only .egstore\*.manifest, as
     // Goat Simulator 3): the Epic account's game with its name, when there's one
-    if let Some(ns) = epic_by_account(app, acc, g) { return Some(Src::Epic(ns)); }
+    if let Some(ns) = epic_by_account(app, acc, g) { by_name("the Epic Games account's games", &g.title); return Some(Src::Epic(ns)); }
     let ctx = Ctx::of(app);
     // (offline: only what's on this computer, and the names already looked up)
     source_in(&ctx, acc, g, &Lookups {
-        ra_has: &|t: &str| if online { ra_game(acc, t) } else { None },
+        ra_has: &|t: &str, h: &RaHint| if online { ra_game(acc, t, h) } else { None },
         steam_find: &|t: &str| steam_by_name(&ctx.tdir, t, online),
+        steam_list: &|id: &str| steam_has_list(&ctx.tdir, id, online),
     })
 }
 thread_local! {
@@ -346,6 +435,52 @@ thread_local! {
     static LOOKUP_FAILED: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
 }
 fn lookup_failed() { LOOKUP_FAILED.with(|f| f.set(true)); }
+thread_local! {
+    /// How the source just found was told (the log): "" by its own IDs or files (Automatic), or
+    /// "By Name (...)" -- its name matched in a store's or another emulator's games.
+    static SRC_HOW: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+    /// Why no source was found (the log).
+    static SRC_WHY: std::cell::RefCell<String> = const { std::cell::RefCell::new(String::new()) };
+}
+fn by_name(what: &str, name: &str) { SRC_HOW.with(|h| *h.borrow_mut() = format!("By Name ({what}: \"{name}\")")); }
+fn why_none(why: String) { SRC_WHY.with(|h| *h.borrow_mut() = why); }
+pub(crate) fn src_how_take() -> String { SRC_HOW.with(|h| std::mem::take(&mut *h.borrow_mut())) }
+pub(crate) fn src_why_take() -> String { SRC_WHY.with(|h| std::mem::take(&mut *h.borrow_mut())) }
+/// A source as the log tells it: the store, emulator or port, the game's ID there, and which copy.
+fn src_desc(src: &Src, g: &GameRef) -> String {
+    let local_kind = |k: &str| match k {
+        "shadps4" => "ShadPS4 (PS4 emulator)", "xenia" => "Xenia (Xbox 360 emulator)", "kyty" => "Kyty (PS4/PS5 emulator)",
+        "ubisoft" => "Ubisoft Connect", "uplayemu" => "Ubisoft Connect emulator", "ea" => "EA app",
+        "markerpatch" | "madnesspatch" | "ladxhd" => "fan patch", "xlln" => "XLiveLessNess",
+        "ps3recomp" => "PS3 Recomp", "ps4recomp" => "PS4 Recomp", "ps4coll" => "PS4 Recomp collection", "x360port" => "Xbox 360 port",
+        "ps3name" => "a PS3 game's list (its RPCS3 copy's trophies stay that copy's)", _ => "another program's records" };
+    if is_acct(&g.folder) {
+        let store = g.folder.split(':').nth(1).unwrap_or("");
+        return format!("account game ({} account, ID {})", match store { "steam" => "Steam", "epic" => "Epic Games", "gog" => "GOG", "ra" => "RetroAchievements", s => s },
+            g.folder.splitn(3, ':').nth(2).unwrap_or(""));
+    }
+    match src {
+        Src::Steam(id, dirs) => format!("Steam (app {id}), {}", match steam_copy(dirs) {
+            SteamCopy::Steam => "Steam's copy", SteamCopy::Emu => "emulated Steam copy (its emulator's files only)",
+            SteamCopy::Other => "Steam's list for another store's or a DRM-free copy (its own folder's files only)" }),
+        Src::Epic(ns) => format!("Epic Games (namespace {ns}){}", if copy_has_emu("epic", &copy_dirs(g)) { ", emulated copy" } else { "" }),
+        Src::Gog(pid, dirs) => format!("GOG (product {pid}){}", if copy_has_emu("gog", dirs) { ", emulated copy" } else { "" }),
+        Src::Rpcs3(d) => format!("RPCS3 ({})", d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()),
+        Src::Ra => format!("RetroAchievements (by its name \"{}\")", g.title),
+        Src::RaGame(id) => format!("RetroAchievements (game {id})"),
+        Src::Local(l) => format!("{} ({})", local_kind(&l.kind), l.id),
+    }
+}
+thread_local! {
+    /// The source found isn't sure yet (what decides it couldn't be known: offline): used for now,
+    /// not kept, looked for again at the next start.
+    static SRC_UNSURE: std::cell::Cell<bool> = const { std::cell::Cell::new(false) };
+}
+thread_local! {
+    /// The RetroAchievements subsets added to the list being read (stores.rs ra_set_id): its sets
+    /// that can be turned Off (TrophySet groups).
+    static RA_GROUPS: std::cell::RefCell<Vec<SetGroup>> = const { std::cell::RefCell::new(Vec::new()) };
+}
 thread_local! {
     /// The trophies of the game being read that only an account showed (not
     /// this computer's files): kept in the trophy record as that account's.
@@ -465,12 +600,16 @@ fn rpcs3_by_name(roots: &[PathBuf], title: &str) -> Option<PathBuf> {
 fn source_in(ctx: &Ctx, acc: &Accounts, g: &GameRef, look: &Lookups) -> Option<Src> {
     let folder = Path::new(&g.folder);
     let meta = meta_of(folder);
-    if meta["trophies"].as_bool() == Some(false) { return None; }
+    if meta["trophies"].as_bool() == Some(false) { why_none("Trophies are Off in its Game Settings".into()); return None; }
     let dirs = game_dirs(&meta, folder, &g.launch);
+    // a PS4 or Xbox 360 game (ShadPS4, Xenia): the files its emulator keeps
+    if matches!(meta["console"].as_str(), Some("PS4") | Some("PS5") | Some("Xbox 360")) && meta["emuGame"].is_string() {
+        return local_source(folder, &meta, &g.title).map(Src::Local);
+    }
     // a PS3 game: its own trophy folder in RPCS3, or (an unofficial version
     // without a trophy list of its own) the one of the game with its name
     let rp_target = dirs.iter().any(|d| crate::ps3::find_rpcs3(d).is_some() && crate::ps3::hdd_dir(d).is_dir());
-    if meta["ps3Key"].is_string() || meta["titleId"].is_string() || meta["console"].as_str().map(|c| c.contains("PS3")).unwrap_or(false) || rp_target {
+    if meta["ps3Key"].is_string() || ps3_title_id(&meta) || meta["console"].as_str().map(|c| c.contains("PS3")).unwrap_or(false) || rp_target {
         let key = meta["ps3Key"].as_str().map(PathBuf::from).or_else(|| dirs.first().cloned()).unwrap_or_default();
         let mut roots = rpcs3_roots(ctx, &key);
         // (first, the RPCS3 the game's own shortcut starts: a disc image or a game kept outside
@@ -483,62 +622,128 @@ fn source_in(ctx: &Ctx, acc: &Accounts, g: &GameRef, look: &Lookups) -> Option<S
             if h.is_dir() { roots.retain(|r| !same(r)); roots.insert(0, h); }
         }
         if let Some(d) = meta["ps3Key"].as_str().and_then(|k| np_comm_id(Path::new(k))).and_then(|np| rpcs3_dir_in(&np, &roots)) { return Some(Src::Rpcs3(d)); }
-        if let Some(d) = rpcs3_by_name(&roots, &g.title) { return Some(Src::Rpcs3(d)); }
+        if let Some(d) = rpcs3_by_name(&roots, &g.title) { by_name("an RPCS3 game", &g.title); return Some(Src::Rpcs3(d)); }
         // (not played in RPCS3 yet: the game's own list, nothing won yet)
         if let Some((np, f)) = meta["ps3Key"].as_str().and_then(|k| trp_near(Path::new(k))) {
             if let Some(d) = trp_dir(&ctx.tdir, &np, &f) { return Some(Src::Rpcs3(d)); }
         }
-        if let Some(d) = trp_by_name(ctx, &roots, &g.title) { return Some(Src::Rpcs3(d)); }
+        if let Some(d) = trp_by_name(ctx, &roots, &g.title) { by_name("a PS3 game's TROPHY.TRP", &g.title); return Some(Src::Rpcs3(d)); }
         // (a shortcut to an RPCS3 kept for one game, its name in another
         // language or shortened: that game's)
-        if meta["ps3Key"].is_null() { if let Some(d) = rpcs3_only_set(&roots) { return Some(Src::Rpcs3(d)); } }
+        if meta["ps3Key"].is_null() { if let Some(d) = rpcs3_only_set(&roots) { by_name("the only game in its RPCS3", &g.title); return Some(Src::Rpcs3(d)); } }
+        why_none(format!("a PS3 game with no trophy list found: not played in RPCS3 ({} RPCS3 folder{} looked in), no TROPHY.TRP with it, no RPCS3 game named \"{}\"",
+            roots.len(), if roots.len() == 1 { "" } else { "s" }, g.title));
         return None;
     }
+    // (a fan patch's or XLiveLessNess' own records, by what's in its folders: trophies/patches.rs)
+    if let Some(l) = patch_source(&dirs) { return Some(Src::Local(l)); }
+    // (a PS3 or PS4 game's PC port, Recomp: the original game's list, the port's records, trophies/psports.rs)
+    if let Some(l) = ps3recomp_source(&ctx.tdir, &dirs).or_else(|| ps4coll_source(&dirs)).or_else(|| ps4recomp_source(&dirs)).or_else(|| x360port_source(&dirs)) { return Some(Src::Local(l)); }
     // a hand-added game started by its store's link (Steam / Epic shortcuts)
     if meta["store"].is_null() {
         if let Some(l) = store_link(folder, &meta, &g.launch) {
             if let Some(id) = l.strip_prefix("steam://rungameid/").map(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).filter(|i| !i.is_empty()) {
                 return Some(Src::Steam(id, dirs));
             }
+            // (Ubisoft Connect's own shortcut: uplay://launch/<app ID>/0)
+            if let Some(id) = l.strip_prefix("uplay://launch/").map(|r| r.chars().take_while(|c| c.is_ascii_digit()).collect::<String>()).filter(|i| !i.is_empty()) {
+                if let Some(x) = ubisoft_local(&id) { return Some(Src::Local(x)); }
+            }
             if l.starts_with("com.epicgames.launcher://apps/") {
                 if let Some(ns) = epic_namespace(&serde_json::json!({ "launch": l }), &dirs) { return Some(Src::Epic(ns)); }
             }
         }
     }
+    let exe = meta["sourceExe"].as_str().map(|e| e.replace('/', "\\").rsplit('\\').next().unwrap_or("").to_string());
     match meta["store"].as_str().unwrap_or("") {
-        "Steam" => if let Some(id) = meta["steamAppId"].as_str() { return Some(Src::Steam(id.to_string(), dirs)); },
+        "Steam" => if let Some(id) = meta["steamAppId"].as_str() {
+            // (a Steam copy of a game whose achievements are only Ubisoft Connect's or the EA app's -- none
+            // on Steam --: their records of it, found by its folder or its program, never by its name;
+            // Steam's list not known yet (offline): Steam's for now, looked at again)
+            if let Some(l) = launcher_source(&dirs, exe.as_deref(), "") {
+                match (look.steam_list)(id) {
+                    Some(false) => return Some(Src::Local(l)),
+                    Some(true) => {}
+                    None => SRC_UNSURE.with(|f| f.set(true)),
+                }
+            }
+            return Some(Src::Steam(id.to_string(), dirs));
+        },
         "Epic Games" => if let Some(ns) = epic_namespace(&meta, &dirs) { return Some(Src::Epic(ns)); },
         "GOG" => if let Some(pid) = gog_product(&dirs) { return Some(Src::Gog(pid, dirs)); },
         _ => {}
     }
-    // (a copy Epic Games installed -- its .egstore folder --: Epic's game, never Steam's or another
-    // store's of the same name; its namespace unknown, the Epic account's game of its name is
-    // taken, see source_of)
-    if dirs.iter().any(|d| d.join(".egstore").is_dir()) { return epic_namespace(&meta, &dirs).map(Src::Epic); }
-    // offline copies of Steam games: their Steam app ID next to the game
-    if let Some(id) = dirs.iter().find_map(|d| steam_appid_near(d)) { return Some(Src::Steam(id, dirs)); }
+    // (a copy Epic Games installed -- its .egstore folder --: Epic's game; its namespace unknown, the
+    // Epic account's game of its name is taken, see source_of -- not known to the account either:
+    // Steam's list by its name, below)
+    if dirs.iter().any(|d| d.join(".egstore").is_dir()) { if let Some(ns) = epic_namespace(&meta, &dirs) { return Some(Src::Epic(ns)); } }
+    // (a game Ubisoft Connect or the EA app installed or played here: their own records of it)
+    if let Some(l) = launcher_source(&dirs, exe.as_deref(), "") { return Some(Src::Local(l)); }
+    if let Some(l) = launcher_source(&dirs, exe.as_deref(), &g.title) { by_name("Ubisoft Connect's or the EA app's records", &g.title); return Some(Src::Local(l)); }
+    // (an offline copy played with a Ubisoft Connect emulator: its files, trophies/emus.rs)
+    if let Some(l) = uplay_emu_source(&dirs, &g.title) { return Some(Src::Local(l)); }
+    // offline copies of Steam games: their Steam app ID next to the game (not an Epic copy's: its
+    // game by its name, below)
+    let epic_copy = dirs.iter().any(|d| d.join(".egstore").is_dir());
+    if !epic_copy { if let Some(id) = dirs.iter().find_map(|d| steam_appid_near(d)) { return Some(Src::Steam(id, dirs)); } }
     // (GOG games added by hand: their goggame file in the program's folder)
     if let Some(pid) = gog_product(&dirs) { return Some(Src::Gog(pid, dirs)); }
-    if !acc.ra_user.is_empty() && !acc.ra_key.is_empty() { if let Some(id) = (look.ra_has)(&g.title) { return Some(Src::RaGame(id)); } }
-    // a game with no list of its own (an unofficial version, a recompilation...):
-    // the official game's, by its name (an RPCS3 one played here, or Steam's)
-    let roots = rpcs3_roots(ctx, folder);
-    if let Some(d) = rpcs3_by_name(&roots, &g.title) { return Some(Src::Rpcs3(d)); }
-    if let Some(d) = trp_by_name(ctx, &roots, &g.title) { return Some(Src::Rpcs3(d)); }
-    // Steam's list by the game's name, or else by its folder's name ("Grand
-    // Theft Auto IV - The Complete Edition" for a game titled "Grand Theft Auto IV")
-    for name in names_of(&g.title, &meta, &dirs) {
-        if let Some(id) = (look.steam_find)(&name) { return Some(Src::Steam(id, dirs)); }
+    // (an emulated console's game: RetroAchievements' list alone -- none until its account is given in
+    // Linked Accounts --, never another store's of its name)
+    if meta["console"].as_str().map(|c| !c.is_empty() && c != "PC").unwrap_or(false) {
+        if !acc.ra_user.is_empty() && !acc.ra_key.is_empty() {
+            let hint = ra_hint(&meta, folder, &g.launch);
+            let r = (look.ra_has)(&g.title, &hint).map(Src::RaGame);
+            let on = meta["console"].as_str().unwrap_or("");
+            if r.is_some() { by_name(&if hint.sure.is_some() { format!("RetroAchievements, its {on} games") } else { "RetroAchievements".to_string() }, &g.title); }
+            else { why_none(format!("RetroAchievements has no {}game named \"{}\"", if hint.sure.is_some() { format!("{on} ") } else { String::new() }, g.title)); }
+            return r;
+        }
+        why_none(format!("an emulated {} game: RetroAchievements' list only, and no RetroAchievements account is given", meta["console"].as_str().unwrap_or("")));
+        return None;
     }
+    // a game with no list of its own, or whose source couldn't be told (an unofficial version, a
+    // recompilation...): Steam's list by its name first -- a game with trophies on Steam and nowhere
+    // else takes Steam's --, or else by its folder's name ("Grand Theft Auto IV - The Complete
+    // Edition" for a game titled "Grand Theft Auto IV"); then RetroAchievements', then a PS3 game's
+    // by its name (an RPCS3 one played here) -- the list alone: what it wins is its own
+    let names = names_of(&g.title, &meta, &dirs);
+    for name in &names {
+        if let Some(id) = (look.steam_find)(name) { by_name("Steam", name); return Some(Src::Steam(id, dirs)); }
+    }
+    let ra = !acc.ra_user.is_empty() && !acc.ra_key.is_empty();
+    if ra { if let Some(id) = (look.ra_has)(&g.title, &RaHint::default()) { by_name("RetroAchievements", &g.title); return Some(Src::RaGame(id)); } }
+    let roots = rpcs3_roots(ctx, folder);
+    if let Some(d) = rpcs3_by_name(&roots, &g.title).or_else(|| trp_by_name(ctx, &roots, &g.title)) {
+        by_name("a PS3 game", &g.title);
+        let id = d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        return Some(Src::Local(Local { kind: "ps3name".into(), id, list: d, won: vec![] }));
+    }
+    why_none(format!("no store's, emulator's or port's files with it, and no game named {} on Steam{}{}", names.iter().map(|n| format!("\"{n}\"")).collect::<Vec<_>>().join(" / "),
+        if ra { ", RetroAchievements" } else { "" }, if roots.is_empty() { "" } else { " or in RPCS3" }));
     None
 }
 
 // The sources: RPCS3 (trophies/rpcs3.rs), Steam and its emulators (trophies/steam.rs),
-// RetroAchievements, Epic Games and GOG (trophies/stores.rs).
+// RetroAchievements, Epic Games and GOG (trophies/stores.rs), the other emulators' files
+// (trophies/local.rs).
 #[path = "trophies/rpcs3.rs"] mod rpcs3;
 #[path = "trophies/steam.rs"] mod steam;
 #[path = "trophies/stores.rs"] mod stores;
+#[path = "trophies/local.rs"] mod local;
+#[path = "trophies/launchers.rs"] mod launchers;
+#[path = "trophies/emus.rs"] mod emus;
+#[path = "trophies/patches.rs"] mod patches;
+#[path = "trophies/psports.rs"] mod psports;
+#[path = "trophies/x360ports.rs"] mod x360ports;
+#[path = "trophies/exophase.rs"] mod exophase;
 pub(crate) use rpcs3::*;
+pub use local::*;
+pub use launchers::*;
+pub use emus::*;
+pub use patches::*;
+pub use psports::*;
+pub use x360ports::*;
 pub use steam::*;
 use stores::*;
 
@@ -560,6 +765,10 @@ mod perm_tests;
 #[path = "trophies/tests.rs"]
 mod tests;
 
+#[cfg(test)]
+#[path = "trophies/app_tests.rs"]
+mod app_tests;
+
 /// The pieces the test campaign checks (campaign_tests.rs).
 #[cfg(test)]
 pub mod campaign {
@@ -569,7 +778,10 @@ pub mod campaign {
         match kind { "rpcs3" => Src::Rpcs3(PathBuf::new()), "steam" => Src::Steam(id.into(), dirs.to_vec()), "gog" => Src::Gog(id.into(), dirs.to_vec()),
             "epic" => Src::Epic(id.into()), _ => Src::Ra }
     }
-    pub fn asks(acc: &Accounts, kind: &str, id: &str, dirs: &[PathBuf]) -> bool { asks_stores(acc, &src(kind, id, dirs)) }
+    pub fn asks(acc: &Accounts, kind: &str, id: &str, dirs: &[PathBuf]) -> bool {
+        let g = GameRef { folder: dirs.first().map(|d| d.display().to_string()).unwrap_or_default(), title: String::new(), launch: String::new(), stamp: String::new() };
+        asks_stores(acc, &g, &src(kind, id, dirs))
+    }
     pub fn every(acc: &Accounts, kind: &str) -> u64 { web_every(acc, &src(kind, "1", &[])) }
     pub fn backoff(every: u64, fails: u32) -> u64 { web_wait(every, fails) }
     pub fn now() -> i64 { super::now() }

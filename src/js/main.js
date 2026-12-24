@@ -2,11 +2,13 @@
 // is chosen). Routes keyboard / mouse / gamepad input to the XMB, and keeps the
 // top-right info box in sync with the signed-in PSN account.
 
-import { call, Input, listen, assetUrl, bumpAsset, logLine } from "./api.js";
+import { call, Input, listen, assetUrl, bumpAsset, logLine, recentSteps } from "./api.js";
+import "./prescale.js";
 import { Keybinds } from "./keybinds.js";
 import { AudioManager } from "./audio.js";
 import { WaveBackground } from "./wave.js";
 import { InfoBox } from "./clock.js";
+import { BgmBox } from "./bgmbox.js";
 import { playIntro } from "./intro.js";
 import { Xmb } from "./xmb.js";
 import { loadPsnAvatars, ColorPicker, OnScreenKeyboard } from "./ui.js";
@@ -31,6 +33,8 @@ const waveGuard = {
     if (reason) g.reason = reason; else delete g.reason;
     call("save_settings", { settings }).catch(() => {});
   },
+  // (a mark of its own, kept with it)
+  note: (k, v) => { const g = (settings.graphics ||= {}); if (g[k] === v) return; g[k] = v; call("save_settings", { settings }).catch(() => {}); },
 };
 // (it starts with the Wave Style last chosen here: xmb.js keeps it in settings.graphics.waveStyle)
 // (Keep Personalization Options when Booting Off: the original look until someone signs in)
@@ -77,6 +81,11 @@ document.body.classList.add("no-user");
 // px-drawn pieces (friend cards) scale with the window: 1.0 at 1080 px tall
 const _ux = () => document.documentElement.style.setProperty("--ux", String((window.innerHeight || 1080) / 1080));
 _ux(); window.addEventListener("resize", _ux);
+// one and two pixels of the screen, in the page's pixels (styles.css --px1 / --px2: the rows' pictures at rest
+// on whole pixels); the display's scale changing (another screen, Windows' scale) too
+const _px = () => { const r = window.devicePixelRatio || 1, s = document.documentElement.style; s.setProperty("--px1", `${1 / r}px`); s.setProperty("--px2", `${2 / r}px`); };
+_px(); window.addEventListener("resize", _px);
+(function watchDpr() { try { matchMedia(`(resolution: ${window.devicePixelRatio || 1}dppx)`).addEventListener("change", () => { _px(); watchDpr(); }, { once: true }); } catch (e) {} })();
 const xmb = new Xmb(audio, wave, {
   onProfileChange: (u) => updateInfobox(u),
   onFriendsOnline: (n, mail) => infobox.setProfile({ friends: n, mail: !!mail }),
@@ -86,12 +95,21 @@ const xmb = new Xmb(audio, wave, {
   infobox,
 });
 xmb.setContext(settings, appInfo);
+// the background music box (Music Settings > Background Music Box Visibility): its song's details
+// from the background music's list (xmb-media.js _bgMeta)
+xmb.bgmBox = new BgmBox(document.getElementById("bgmbox"), audio, {
+  on: () => xmb.settings?.behavior?.bgmBox !== false,
+  meta: (url) => (xmb._bgMeta && xmb._bgMeta.get(url)) || null,
+});
 
 // Dev/debug hooks (harmless in production): let headless tests and the console
 // reach the live XMB + wave instances.
 window.__xmb = xmb; window.__wave = wave; window.__manifest = manifest;
 // (a held Up / Down in a media list goes at the console's pace: holdPace)
-window.__xmbListHold = () => { try { return !xmb.overlay && !xmb.locked && xmb._smoothList(xmb._level()); } catch (e) { return false; } };
+window.__xmbListHold = () => { try {
+  // (choosing a picture for a user: its list too, xmb-users.js / usermenus.js IconChooser)
+  if (xmb.overlay && xmb.overlay === xmb.iconChooser) return xmb.iconChooser.focus === "list";
+  return !xmb.overlay && !xmb.locked && xmb._smoothList(xmb._level()); } catch (e) { return false; } };
 
 // scroll any title that's too long to show in full (applies app-wide)
 startMarquees();
@@ -244,6 +262,19 @@ function lsTick() {
 }
 window.addEventListener("keyup", (e) => { const a = Keybinds.actionFor(e.code); if (a in LS) lsHeld.delete(a); });
 window.addEventListener("blur", () => lsHeld.clear());
+// the Music Player or the Video Player open (the Photo Viewer leaves the background music on)
+const inPlayer = () => !!document.getElementById("musicplayer")?.classList.contains("show")
+  || !!document.querySelector("#mediaview.show .vp");
+// a music key: the song it starts, the clock's hands sweeping round while it loads (more than a
+// moment: a drive waking up), wherever you are (xmb.js _clockWait). The menus go on meanwhile, the
+// buttons pressed then answered as ever: the song is read on a thread of the system's own
+// (media://, lib.rs), the page never waiting for it. (Before, they were left out until it played:
+// read on the window's own thread, the page stood still meanwhile and caught up afterwards.)
+function musicKey(id) {
+  const r = xmb.audio.bgControl(id);
+  if (!r) return;
+  xmb._clockWait(r);
+}
 function bindAction(a, e) {
   if (!a) return;
   e && e.preventDefault();
@@ -257,6 +288,13 @@ function bindAction(a, e) {
   if (a === "hud") { toggleHud(); return; }
   if (a === "brnexttab") { if (xmb.browserActive) xmb.browserButton("brnexttab"); return; }
   if (a === "brfullscreen") { if (xmb.browserActive) xmb._browserCmd("fullscreen"); return; }
+  // the music keys (F7 / F8 / F9): the background music's, anywhere but in the Music Player and
+  // the Video Player (they play their own: nothing then)
+  if (a === "musicprev" || a === "musicplay" || a === "musicnext") {
+    if ((e && (e.repeat || _kbRepNow)) || inPlayer()) return;
+    musicKey({ musicprev: "prev", musicplay: "playpause", musicnext: "next" }[a]);
+    return;
+  }
   // Close System (F4): no question asked. Not while Change Keybinds is open,
   // nor a key held down repeating (the key just bound mustn't close the system)
   if (a === "quit") {
@@ -299,7 +337,22 @@ function kbRepTick() {
 // when the window last came to the front (see "quit" above)
 let _focusedAt = -1e9;
 window.addEventListener("focus", () => { _focusedAt = performance.now(); });
+// The page slow to answer: a key reaching it late (the window's own thread busy meanwhile -- reading
+// a file for the page, say --), or the page itself busy a long while: noted in MaXMB.log with what
+// the system had just done, to find what holds it up (one line every 2 s at most)
+let _slowAt = -1e9;
+function noteSlow(what, ms) {
+  const now = performance.now();
+  if (now - _slowAt < 2000) return; _slowAt = now;
+  const before = recentSteps();
+  logLine("warn", `menus: ${what} ${Math.round(ms)} ms late${before ? ` (just before: ${before})` : ""}`);
+}
+try {
+  new PerformanceObserver((l) => { for (const e of l.getEntries()) if (e.duration > 250) noteSlow("the page was busy, its buttons answered", e.duration); })
+    .observe({ type: "longtask", buffered: false });
+} catch (e) {}
 window.addEventListener("keydown", (e) => {
+  { const lag = performance.now() - e.timeStamp; if (lag > 250 && lag < 60000) noteSlow(`a key (${e.code}) reached the page`, lag); }
   Input.lastKind = "keyboard";
   // (a key held down repeating, not pressed again (marked as a repeat or not,
   // see _keysDown): lists speed up only then, see holdAccel)
@@ -432,11 +485,19 @@ let _hadPad = null;
 // anew, see focus.rs)
 listen("game-exited", () => { call("page_alive").catch(() => {}); });
 
+// A sign-in window (Linked Accounts: Epic Games, GOG): △ on the controller there asks for the
+// on-screen keyboard; it opens here, in front (password: a password field, shown as dots); what's
+// typed goes back to the sign-in window, typed there as a keyboard does (browser/signin.rs)
+// (its page's title, address and loading, on the browser's bars around it: xmb-browser.js _signinMeta)
+listen("xmb-signin-meta", (p) => { xmb._signinMeta(p); });
+listen("xmb-signin-osk", (p) => { xmb._signinOsk(!!(p && p.password), (p && p.value) || "", (p && p.snap) || null); });
+
 listen("xmb-pad", (p) => {
   if (!p) return;
   if (p.native) { xmb.nativePad = true; return; }
   if (p.exit) { if (xmb.browserActive) xmb.exitBrowser(); return; }
   if (p.screenshot) { xmb.screenshot(); return; }
+  if (p.music) { if (!inPlayer()) musicKey(p.music); return; }
   // the right stick, read natively while the browser is up: the on-screen keyboard moves
   if (p.rs) { if (xmb.browserActive && OnScreenKeyboard.active) OnScreenKeyboard.active.onRightStick(p.rs[0], p.rs[1]); return; }
   if (!p.a || !xmb.browserActive) return;
@@ -532,6 +593,16 @@ function readGamepad() {
     { const any = pad.buttons.some((b) => b && b.pressed);
       if (any && !gp.anyPrev && window.__introSkip) { Input.lastKind = "controller"; window.__introSkip(); }
       gp.anyPrev = any; }
+    // the page given the focus again (a sign-in window or its keyboard closed, another program left):
+    // the buttons and the stick held then aren't presses here -- read as pressed at once, a ○ held to
+    // cancel a sign-in reached the menus as a ○ press, and a ✕ held as a field was chosen a key on its
+    // keyboard --; they count once let go
+    { const foc = document.hasFocus();
+      if (foc && gp.focused === false) {
+        for (const n of ["cross", "circle", "triangle", "square", "select", "start", "l1", "r1", "l2", "r2", "l3", "r3"]) gp.prev[n] = press(map[n]);
+        gp.dirHeld = true;
+      }
+      gp.focused = foc; }
     // native feed active: just keep the edge state current, act on nothing
     if (xmb.browserActive && xmb.nativePad) {
       for (const n of ["cross", "circle", "triangle", "square", "select", "start", "l1", "r1", "l2", "r2", "l3", "r3"]) gp.prev[n] = press(map[n]);
@@ -578,6 +649,8 @@ function readGamepad() {
     }
     for (const k of ["up", "down", "left", "right"]) Input.held[k] = dir === k || !!kbHeld[k];
     const tnow = performance.now();
+    // (a direction held as the page got the focus: once let go)
+    if (gp.dirHeld) { if (dir) dir = null; else gp.dirHeld = false; }
     if (dir) {
       if (dir !== gp.dir) { gp.dir = dir; window.__inputRepeat = false; gpd(dir); gp.dirNext = tnow + holdPace(dir)[0]; }   // initial delay
       else if (tnow >= gp.dirNext) { const every = holdPace(dir)[1]; window.__inputRepeat = true; gpd(dir); window.__inputRepeat = false; gp.dirNext = Math.max(gp.dirNext + every, tnow - every); }        // repeat rate

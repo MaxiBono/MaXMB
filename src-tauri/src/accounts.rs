@@ -8,12 +8,12 @@
 //!   and Playnite do: Epic's and GOG's launchers' own sign-in (the code the
 //!   page hands back is exchanged for the account).
 //!
-//! Kept in content\data\accounts.dat, encrypted with Windows' own data
+//! Kept in content\Data\accounts.dat, encrypted with Windows' own data
 //! protection (DPAPI: only this Windows user on this computer can read it).
 //! No passwords are ever seen or kept: the sign-ins happen on the stores'
 //! own pages. Epic keeps only the account's ID and name (its session is
 //! closed right after), GOG a renewal token. Sign Out deletes the store's cookies
-//! (content\data\webview_login) too;
+//! (content\Data\webview_login) too;
 //! Remove All Accounts Information deletes everything (account_remove_all).
 
 use serde::{Deserialize, Serialize};
@@ -204,6 +204,9 @@ if(location.hostname==={h:?}&&location.pathname.indexOf({p:?})===0){{
 }
 
 static LOGIN_N: std::sync::atomic::AtomicU32 = std::sync::atomic::AtomicU32::new(0);
+/// Where the sign-in window goes (physical pixels): the Internet Browser's page panel, between the grey
+/// bars MaXMB's page draws around it (xmb-browser.js _browserScreenRect); None: a window of its own.
+static SIGNIN_RECT: Mutex<Option<(i32, i32, u32, u32)>> = Mutex::new(None);
 /// A window on a store's page; `catch` reads the answer from an address
 /// the page goes to. None: closed, or nothing after `secs`.
 fn web_window(app: &AppHandle, url: &str, title: &str, visible: bool, script: String, secs: u64,
@@ -211,25 +214,59 @@ fn web_window(app: &AppHandle, url: &str, title: &str, visible: bool, script: St
     let (tx, rx) = std::sync::mpsc::channel::<Option<String>>();
     let label = format!("login{}", LOGIN_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let tx2 = tx.clone();
-    let w = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url.parse().ok()?))
-        .title(title).inner_size(980.0, 780.0).center().visible(visible).focused(visible).always_on_top(visible)
+    let app2 = app.clone();
+    let label2 = label.clone();
+    // (a sign-in the user sees, in the browser's panel: no title bar or edges -- nothing to press, drag or
+    // stretch there --, shown once in place)
+    let rect = if visible { *SIGNIN_RECT.lock().unwrap_or_else(|e| e.into_inner()) } else { None };
+    let mut b = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(url.parse().ok()?))
+        .title(title).inner_size(980.0, 780.0).center().visible(visible && rect.is_none()).focused(visible).always_on_top(visible)
         .data_directory(crate::paths::login_webview_dir(app))
-        .initialization_script(&script)
+        .initialization_script(&script);
+    if rect.is_some() { b = b.decorations(false).resizable(false).skip_taskbar(true).shadow(false); }
+    // (a sign-in the user sees: its text fields told of, and filled from MaXMB's keyboard: browser/signin.rs)
+    if visible {
+        let (app3, label3, app4, app5) = (app.clone(), label.clone(), app.clone(), app.clone());
+        b = b.initialization_script(crate::browser::signin_script())
+            // (its page's own windows -- signing in through Steam, Google, Discord... --: in it)
+            .on_new_window(move |u, f| crate::browser::signin_new_window(&app3, &label3, u, f))
+            // (the page's title and address, and its loading, on the browser's bars: xmb-browser.js)
+            .on_document_title_changed(move |_, t| { use tauri::Emitter; let _ = app4.emit("xmb-signin-meta", serde_json::json!({ "title": t })); })
+            .on_page_load(move |_, p| { use tauri::Emitter;
+                let _ = app5.emit("xmb-signin-meta", serde_json::json!({ "loading": matches!(p.event(), tauri::webview::PageLoadEvent::Started), "url": p.url().as_str() })); });
+    }
+    let w = b
         .on_navigation(move |u| {
             let s = u.as_str();
             if s.starts_with(GRAB) { let _ = tx2.send(net::query_val(s, "d")); return false; }
+            // (△ on the controller: whether the field chosen is a password field -- yes or no, never
+            // its text --; MaXMB's on-screen keyboard opens: browser/signin.rs)
+            if s.starts_with(crate::browser::SIGNIN_FIELD) { crate::browser::signin_field(&app2, &label2, s); return false; }
+            // (a page opened in the sign-in window's place closing itself: back to the sign-in page)
+            if s.starts_with(crate::browser::SIGNIN_CLOSE) { crate::browser::signin_closed(&app2, &label2); return false; }
             if let Some(v) = catch(s) { let _ = tx2.send(Some(v)); return false; }
             true
         })
         .build().ok()?;
+    if let Some((x, y, ww, hh)) = rect {
+        let _ = w.set_position(tauri::PhysicalPosition::new(x, y));
+        let _ = w.set_size(tauri::PhysicalSize::new(ww, hh));
+        let _ = w.show();
+        let _ = w.set_focus();
+    }
     w.on_window_event(move |e| if let tauri::WindowEvent::Destroyed = e { let _ = tx.send(None); });
+    // (a sign-in the user sees: the controller as its mouse and keyboard, until it's done)
+    let ctl = visible.then(|| crate::browser::signin_controls(app, &label));
     let r = rx.recv_timeout(Duration::from_secs(secs)).ok().flatten();
+    drop(ctl);
     let _ = w.destroy();
     r
 }
 
 #[tauri::command]
-pub async fn account_login(app: AppHandle, user: String, store: String) -> Result<String, String> {
+pub async fn account_login(app: AppHandle, user: String, store: String, x: Option<i32>, y: Option<i32>, w: Option<u32>, h: Option<u32>) -> Result<String, String> {
+    // (the browser's page panel the page gives: the sign-in window there)
+    *SIGNIN_RECT.lock().unwrap_or_else(|e| e.into_inner()) = match (x, y, w, h) { (Some(x), Some(y), Some(w), Some(h)) if w > 100 && h > 100 => Some((x, y, w, h)), _ => None };
     tauri::async_runtime::spawn_blocking(move || {
         let name = match store.as_str() {
             "epic" => epic_login(&app, &user),
@@ -242,26 +279,56 @@ pub async fn account_login(app: AppHandle, user: String, store: String) -> Resul
     }).await.map_err(|e| e.to_string())?
 }
 
-/// The stores' sites each sign-in leaves cookies for (in content\data\webview_login).
+/// The stores' sites each sign-in leaves cookies for (in content\Data\webview_login).
 fn store_domains(store: &str) -> &'static [&'static str] {
-    match store { "epic" => &["epicgames.com", "unrealengine.com"], "gog" => &["gog.com"], _ => &[] }
+    match store { "epic" => &["epicgames.com", "unrealengine.com", "epicgames.dev", "fortnite.com"], "gog" => &["gog.com", "gog-statics.com"], _ => &[] }
 }
-/// The sign-in windows' cookies deleted: the stores' (`domains`), or every one
-/// (None: all their browsing data). A hidden window on the same data folder
-/// reaches them; not on the main thread (Windows' WebView2 would wait forever).
-fn clear_login_cookies(app: &AppHandle, domains: Option<&[&str]>) {
+/// The other sites a store's sign-in can go through (its "Sign in with ..." buttons, opened as its
+/// windows): their sign-ins are left in the same place, and go with a Sign Out too.
+const SIGNIN_PROVIDERS: &[&str] = &["google.com", "youtube.com", "discord.com", "facebook.com", "apple.com", "icloud.com",
+    "live.com", "microsoft.com", "microsoftonline.com", "xbox.com", "playstation.com", "sonyentertainmentnetwork.com", "sony.com",
+    "steampowered.com", "steamcommunity.com", "nintendo.com", "nintendo.net", "twitch.tv", "amazon.com", "lego.com", "hcaptcha.com"];
+/// The sign-in windows' cookies deleted: the sites' (`domains`, and each one's subdomains), or every
+/// one (None: all their browsing data). A hidden window on the same data folder reaches them; not on
+/// the main thread (Windows' WebView2 would wait forever). Its cookie store is asked again until it
+/// answers (a window just made may not have them yet: nothing was deleted then), and asked once more
+/// after, to tell they're gone. Logged: how many, from how many sites (never their values).
+fn clear_login_cookies(app: &AppHandle, domains: Option<&[&str]>, why: &str) {
     let label = format!("login{}", LOGIN_N.fetch_add(1, std::sync::atomic::Ordering::Relaxed));
     let Ok(blank) = "about:blank".parse() else { return };
     let Ok(w) = tauri::WebviewWindowBuilder::new(app, &label, tauri::WebviewUrl::External(blank))
         .title("MaXMB").visible(false).focused(false)
-        .data_directory(crate::paths::login_webview_dir(app)).build() else { return };
+        .data_directory(crate::paths::login_webview_dir(app)).build() else {
+            crate::log::line("WARN", "accounts", &format!("{why}: the sign-in windows' cookies couldn't be reached (no window for them)"));
+            return };
     match domains {
-        None => { let _ = w.clear_all_browsing_data(); }
+        None => {
+            let ok = w.clear_all_browsing_data().is_ok();
+            crate::log::line(if ok { "INFO" } else { "WARN" }, "accounts", &format!("{why}: the sign-in windows' browsing data (cookies included) {}", if ok { "deleted" } else { "couldn't be deleted" }));
+        }
         Some(ds) => {
-            for c in w.cookies().unwrap_or_default() {
+            let ours = |c: &tauri::webview::Cookie<'static>| {
                 let d = c.domain().unwrap_or("").trim_start_matches('.').to_lowercase();
-                if ds.iter().any(|x| d == *x || d.ends_with(&format!(".{x}"))) { let _ = w.delete_cookie(c); }
+                ds.iter().any(|x| d == *x || d.ends_with(&format!(".{x}")))
+            };
+            // (asked until its store answers with something, 3 s at most: none at all then -- nothing kept)
+            let t0 = std::time::Instant::now();
+            let mut all = Vec::new();
+            loop {
+                match w.cookies() { Ok(c) if !c.is_empty() => { all = c; break; } _ => {} }
+                if t0.elapsed() > Duration::from_secs(3) { break; }
+                std::thread::sleep(Duration::from_millis(150));
             }
+            let mine: Vec<_> = all.into_iter().filter(|c| ours(c)).collect();
+            let mut sites: Vec<String> = mine.iter().map(|c| c.domain().unwrap_or("").trim_start_matches('.').to_lowercase()).collect();
+            sites.sort(); sites.dedup();
+            let n = mine.len();
+            for c in mine { let _ = w.delete_cookie(c); }
+            std::thread::sleep(Duration::from_millis(200));
+            let left = w.cookies().map(|c| c.iter().filter(|c| ours(c)).count()).unwrap_or(0);
+            crate::log::line(if left == 0 { "INFO" } else { "WARN" }, "accounts", &format!("{why}: {n} sign-in cookie{} deleted ({}){}",
+                if n == 1 { "" } else { "s" }, if sites.is_empty() { "none kept".to_string() } else { sites.join(", ") },
+                if left == 0 { String::new() } else { format!("; {left} still there") }));
         }
     }
     let _ = w.destroy();
@@ -279,7 +346,9 @@ pub async fn account_logout(app: AppHandle, user: String, store: String) -> Resu
         });
         if store == "gog" { GOG_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).drop_tok(&user); }
         if store == "epic" { epic_end_session(&user); }
-        clear_login_cookies(&app, Some(store_domains(&store)));
+        // (the store's sites' and the ones its sign-in can go through: Google, Discord...)
+        let ds: Vec<&str> = store_domains(&store).iter().chain(SIGNIN_PROVIDERS.iter()).copied().collect();
+        clear_login_cookies(&app, Some(&ds), &format!("Sign Out ({})", if store == "epic" { "Epic Games" } else { "GOG" }));
         crate::trophies::forget_user(&user);
     }).await.map_err(|e| e.to_string())
 }
@@ -295,7 +364,7 @@ pub async fn account_remove_all(app: AppHandle, user: String) -> Result<(), Stri
         let mut all = load(&app); all.remove(&user); save(&app, &all);
         GOG_TOKEN.lock().unwrap_or_else(|e| e.into_inner()).drop_tok(&user);
         epic_end_session(&user);
-        clear_login_cookies(&app, None);
+        clear_login_cookies(&app, None, "Remove All Accounts Information");
         crate::steamfriends::forget_own_avatar(&app, &old.steam_id);
         crate::steamfriends::clear_cache(&app);
         crate::steamfriends::forget_levels(&app, &user);
@@ -439,4 +508,74 @@ mod tests {
         let s = grab_script("www.epicgames.com", "/id/api/redirect", "");
         assert!(s.contains("\"www.epicgames.com\"") && s.contains(GRAB));
     }
+}
+
+#[cfg(all(test, target_os = "linux"))]
+mod signout_tests {
+    use super::*;
+    use std::io::{Read, Write};
+    /// Sign Out deletes the sign-in windows' cookies of the sites named (and their subdomains), and only
+    /// theirs: two sites set cookies in the sign-in windows' own data folder, one is signed out, the other
+    /// keeps its cookies (WebKitGTK here; WebView2 on Windows).
+    #[test]
+    fn sign_out_deletes_only_its_sites_cookies() {
+        if std::env::var("XMB_APP_TEST").ok().as_deref() != Some("1") { return; }
+        use tauri::Manager;
+        let content = std::env::temp_dir().join(format!("xmb_signout_{}", std::process::id()));
+        let _ = fs_remove(&content);
+        std::fs::create_dir_all(&content).unwrap();
+        std::env::set_var("PS3XMB_CONTENT", &content);
+        // a page that sets a cookie for whichever host it's asked as (127.0.0.1 and localhost: two sites)
+        let srv = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+        let port = srv.local_addr().unwrap().port();
+        std::thread::spawn(move || { for c in srv.incoming().flatten() { let mut c = c; let mut b = [0u8; 2048]; let n = c.read(&mut b).unwrap_or(0);
+            let req = String::from_utf8_lossy(&b[..n]).to_string();
+            let host = req.lines().find(|l| l.to_lowercase().starts_with("host:")).map(|l| l[5..].trim().split(':').next().unwrap_or("").to_string()).unwrap_or_default();
+            let body = "<html><body>ok</body></html>";
+            let _ = write!(c, "HTTP/1.1 200 OK\r\nContent-Type: text/html\r\nSet-Cookie: session_{h}=1; Path=/; Max-Age=3600\r\nSet-Cookie: other_{h}=2; Path=/; Max-Age=3600\r\nContent-Length: {}\r\nConnection: close\r\n\r\n{body}",
+                body.len(), h = host.replace('.', "_")); } });
+        let mut app = tauri::Builder::default().any_thread().build(tauri::generate_context!()).expect("the app");
+        let h = app.handle().clone();
+        let dir = crate::paths::login_webview_dir(&h);
+        let mut wins = Vec::new();
+        for (i, host) in ["127.0.0.1", "localhost"].iter().enumerate() {
+            let w = tauri::WebviewWindowBuilder::new(&app, format!("cookie{i}"), tauri::WebviewUrl::External(format!("http://{host}:{port}/").parse().unwrap()))
+                .visible(false).data_directory(dir.clone()).build().expect("a window");
+            wins.push(w);
+        }
+        let t0 = Instant::now();
+        let count = |w: &tauri::WebviewWindow, d: &str| w.cookies().map(|c| c.iter().filter(|c| c.domain().unwrap_or("").trim_start_matches('.') == d).count()).unwrap_or(0);
+        // (the pages loaded, their cookies there -- the cookies asked for off the window's thread, as Sign Out does)
+        let (tx, rx) = std::sync::mpsc::channel();
+        let (w0, w1) = (wins[0].clone(), wins[1].clone());
+        std::thread::spawn(move || {
+            let t = Instant::now();
+            while t.elapsed() < Duration::from_secs(20) && (count(&w0, "127.0.0.1") < 2 || count(&w1, "localhost") < 2) { std::thread::sleep(Duration::from_millis(200)); }
+            let before = (count(&w0, "127.0.0.1"), count(&w1, "localhost"));
+            for w in [&w0, &w1] { let _ = w.destroy(); }
+            let h2 = w0.app_handle().clone();
+            clear_login_cookies(&h2, Some(&["127.0.0.1"]), "test Sign Out");
+            // (read again from a new window on the same folder: what's kept on disk)
+            let w = tauri::WebviewWindowBuilder::new(&h2, "cookie_after", tauri::WebviewUrl::External("about:blank".parse().unwrap()))
+                .visible(false).data_directory(crate::paths::login_webview_dir(&h2)).build().unwrap();
+            std::thread::sleep(Duration::from_millis(800));
+            let after = (count(&w, "127.0.0.1"), count(&w, "localhost"));
+            let _ = w.destroy();
+            let _ = tx.send((before, after));
+        });
+        let mut got = None;
+        while t0.elapsed() < Duration::from_secs(60) {
+            #[allow(deprecated)] // (tauri 2.13: run_return suggested; the test drives the loop itself while it waits)
+            app.run_iteration(|_, _| {});
+            if let Ok(r) = rx.try_recv() { got = Some(r); break; }
+            std::thread::sleep(Duration::from_millis(5));
+        }
+        let (before, after) = got.expect("the cookies looked at");
+        eprintln!("sign-in cookies: before {before:?}, after Sign Out of 127.0.0.1 {after:?}");
+        assert_eq!(before, (2, 2), "each site's two cookies set");
+        assert_eq!(after.0, 0, "the signed-out site's cookies gone");
+        assert_eq!(after.1, 2, "the other site's cookies kept");
+        let _ = fs_remove(&content);
+    }
+    fn fs_remove(p: &std::path::Path) -> std::io::Result<()> { std::fs::remove_dir_all(p) }
 }

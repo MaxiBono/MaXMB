@@ -10,7 +10,7 @@ use std::path::PathBuf;
 use std::sync::{Mutex, OnceLock};
 
 /// (the log stops growing past this size; a fresh one is made at the next start)
-const MAX_BYTES: u64 = 5 * 1024 * 1024;
+const MAX_BYTES: u64 = 20 * 1024 * 1024;
 
 struct Log { file: Option<File>, size: u64, last: String, repeats: u32, full: bool }
 
@@ -69,6 +69,27 @@ pub fn init(app: &tauri::AppHandle) {
 /// file, with nothing allocated and no lock taken (the memory may be damaged by then).
 #[cfg(test)]
 mod tests {
+    /// The steps written by default cost nothing to speak of: a line written to the file (opened
+    /// as at a start) takes a few microseconds; a session writes a few hundred of them.
+    #[test]
+    fn a_line_costs_microseconds() {
+        let d = std::env::temp_dir().join(format!("xmb_logcost_{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&d); std::fs::create_dir_all(&d).unwrap();
+        let f = std::fs::File::create(d.join("MaXMB.log")).unwrap();
+        { let mut s = super::state().lock().unwrap(); s.file = Some(f); s.size = 0; s.full = false; }
+        let n = 2000;
+        let t = std::time::Instant::now();
+        for i in 0..n { super::line("INFO", "games", &format!("game library read: {i} games, 12 ms")); }
+        let per = t.elapsed().as_secs_f64() * 1e6 / n as f64;
+        { let mut s = super::state().lock().unwrap(); s.file = None; }
+        let text = std::fs::read_to_string(d.join("MaXMB.log")).unwrap();
+        assert!(text.lines().count() >= n);
+        eprintln!("a log line: {per:.1} microseconds");
+        // (generous for a slow disk: still nothing next to a frame's 16 ms)
+        assert!(per < 200.0, "{per} us a line");
+        let _ = std::fs::remove_dir_all(&d);
+    }
+
     #[test]
     fn the_last_four_sessions_logs_are_kept() {
         let d = std::env::temp_dir().join(format!("xmb_logs_{}", std::process::id()));
@@ -218,8 +239,13 @@ macro_rules! warn_log {
 }
 
 /// From the menus: errors, warnings and failed requests.
-#[tauri::command]
-pub fn log_write(level: String, msg: String) {
+fn log_write(level: String, msg: String) {
     let level = match level.to_lowercase().as_str() { "error" => "ERROR", "info" => "INFO", _ => "WARN" };
     line(level, "menus", &msg);
+}
+/// From the menus: the lines written meanwhile, all at once ([level, message] each): one request
+/// for many lines, so the steps written by the menus cost them nothing to speak of.
+#[tauri::command]
+pub fn log_lines(lines: Vec<(String, String)>) {
+    for (level, msg) in lines { log_write(level, msg); }
 }

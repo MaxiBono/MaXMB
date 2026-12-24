@@ -1,3 +1,810 @@
+2.1.0:
+
+
+------------------------------------------------------------------------
+1. More consoles: PS1, PS2, PSP, PS4, PS5 and Xbox 360 games (new)
+------------------------------------------------------------------------
+
+Game Recognition finds the games of PCSX2 (PS2), DuckStation (PS1), PPSSPP (PSP), ShadPS4 (PS4),
+KytyPS5 (PS5) and Xenia (Xbox 360), by their own files and by their emulators' shortcuts, as it
+finds PS3 games. emu.rs, emu/discs.rs and gamesrc/discs.rs (new).
+
+- Each game gets its folder in content\Games with a shortcut that starts it in its emulator, as
+  the emulators' own Create Shortcut makes them:
+  - PCSX2: pcsx2-qt.exe -batch -- "<game>" (an older pcsx2.exe: --nogui "<game>")
+  - DuckStation: duckstation-qt-....exe -batch -- "<game>"
+  - PPSSPP: PPSSPPWindows64.exe "<game>"
+  - ShadPS4: shadPS4.exe -g "<game>\eboot.bin"
+  - KytyPS5: kyty.exe "<game>"
+  - Xenia: xenia_canary.exe "<game>" (with --config "<the game's settings>" when Xenia Manager
+    keeps some)
+  (-batch: the emulator closes with the game, as RPCS3's --no-gui; PPSSPP has none.) Started by
+  the emulator directly, as the shortcut says (launcher.rs, as RPCS3's), so the game is followed
+  while it runs. The emulators stay listed as programs too.
+- Emulators' shortcuts: looked for loose in a source folder (either mode) and in its folders; in a
+  "Separate Apps" folder they're games, not programs. The emulator alone (no game) is not one. The
+  emulator is told by its file name; the game is the argument after "--", or the last one that
+  isn't an option. One game however many shortcuts start it (the record keys it by its game's file).
+- The emulators are found the way RPCS3 is: in a game folder (or a folder in it), one a source
+  folder is inside, the one an emulator shortcut starts; the one found is kept (sources.json) while
+  it's there. A game in an emulator's own folder or list is started by that emulator. A game found
+  before its emulator gets its folder once the emulator is found; an emulator that moved: its
+  games' shortcuts made again for where it is now.
+- Where the games are looked for:
+  - loose in a source folder, and in a game folder that isn't a program's (two folders down);
+  - in each emulator's own folder (four folders down: a PPSSPP memory stick's PSP\GAME too);
+  - the emulators' own game lists: PPSSPP's ppsspp.ini (the folder it last showed, its pinned
+    folders, its recent games), PCSX2's PCSX2.ini and DuckStation's settings.ini ([GameList]
+    Paths, and RecursivePaths with the folders in them), ShadPS4's user\config.json / config.toml
+    and %APPDATA%\shadPS4's (its install folders, two folders down); next to the emulator
+    (portable), or in Documents / %LOCALAPPDATA% where they keep them otherwise.
+  Only so much is looked at (20000 files and folders per emulator), and with the quicker look (only
+  what changed) only the places that changed since.
+- Which console a file is for is read from inside it, never guessed from its name:
+  - .iso / .cso / .bin / .img (and a .cue's track): PSP_GAME or UMD_DATA.BIN -> PSP; SYSTEM.CNF
+    with BOOT2 -> PS2, with BOOT (or a PSX.EXE) -> PS1. A PS3 disc stays RPCS3's; an .iso with
+    nothing PlayStation in it is tried as an Xbox 360 disc (XDVDFS "MICROSOFT*XBOX*MEDIA", also a
+    Redump copy whose video part reads as ISO 9660); a PC disc or another console's is left alone.
+    (iso.rs reads CDs read whole too: 2352-byte sectors; a .cso's blocks inflated as read.)
+  - EBOOT.PBP: its PARAM.SFO (ME: a PS1 Classic -> DuckStation; otherwise PSP). Only its header is
+    read (a PS1 Classic's is hundreds of MB).
+  - .m3u: one game, as its first disc; its discs and a .cue's tracks aren't games of their own.
+  - .chd: a DVD -> PS2 (PSP in a PSP folder); a CD -> by the folders it's in (PS1, PSX, PS2, "Sony
+    - PlayStation"...) or DuckStation's / PCSX2's list; otherwise left alone (Saturn, Dreamcast and
+    other CDs are .chd too).
+  - A folder with eboot.bin and sce_sys\param.sfo / param.json (its eboot.bin, nothing in it
+    looked through): param.sfo CATEGORY gd -> PS4; param.json's PPSA Title ID with
+    applicationCategoryType 0 -> PS5; else none (an update, a patch or an add-on, logged). A .zar
+    archive: PS5 when it has a PS5 game's identity. default.xex (XEX2), Games on Demand files
+    (00007000 folder: their STFS header's name, Title ID and thumbnail): Xbox 360.
+- Their own name, Title ID, version and media, as a PS3 game's: PSP games and PS1 Classics from
+  PARAM.SFO (ICON0.PNG -> icon, PIC1.PNG -> background, ICON1.PMF -> preview.mp4, SND0.AT3 ->
+  music.flac), PS4 / PS5 games from sce_sys and param.json (also inside a .zar), Games on Demand
+  from their thumbnail; copied out once. PS1 / PS2 discs and Xbox 360 discs have none of their own:
+  the shortcut's or file's name (clean_title), no Title ID, so the game databases find their art. A
+  picture chosen for a shortcut is its icon; the emulator's own never is. A PSP game's shortcut has
+  its own icon (ICON0.PNG).
+- ShadPS4's launcher: its Version Manager's versions (qt_ui.ini [version_manager] versionPath,
+  <launcher>\versions, %APPDATA%\shadPS4QtLauncher\versions): the newest shadPS4.exe it downloaded
+  starts its games; the launcher itself is never kept as the one that starts them. Games found with
+  no ShadPS4 downloaded yet wait, and are made once one is (logged).
+- Xenia Manager: its Xenias (config.json emulators) come first, and the games it lists (games.json:
+  the game's file, its settings, its Xenia, its title and ID) are Xbox 360 games whatever their
+  file is, started by their own Xenia, with Xenia Manager's icon (Icon.ico's largest picture: its
+  RGB PNGs read as any PNG) and background. XeniaManager.BigScreen.exe and other managers,
+  launchers and updaters aren't taken for Xenia (nor KytyPS5's updater for KytyPS5).
+- A game both loose and in an emulator's folder or list is started by that emulator. Deleted by the
+  user: not made again. Shortcuts put into content\Games by hand: given their console, name and
+  media once (fill_emu_folders).
+- The log: each emulator found (and gone), where each one's games are looked for (its settings
+  file and each folder), each game made (its file, its folder, the command line), the games no
+  emulator starts yet (per console), the files left alone and why (per folder), a folder of a list
+  that isn't there, and any folder or shortcut that couldn't be written (with the error).
+- Every emulator's places are looked through once after updating (LOOKS_VERSION 2), so games made
+  before get what they haven't got (never in place of what Game Settings chose or removed).
+
+
+------------------------------------------------------------------------
+2. Trophies of more platforms (new)
+------------------------------------------------------------------------
+
+Read as the Achievements project (PSerban93 / JokerVerse, MIT License) reads them; each one's file
+formats and places are written at the top of its file. Every list is read from this computer, the
+moment it's written: no waiting for a store's servers.
+
+- Emulators' games (trophies/local.rs):
+  - ShadPS4: the game's list once it has been started (trophy\<NPWR>), its own grades and Platinum,
+    each user's won ones (home\<user>\trophy\<NPWR>.xml); the game's NPWR from its npbind.dat (else
+    its name); older versions' game_data too. Before it's first played, the game's own
+    trophy00.trp, read and decrypted (its ESFM: the console's published retail key, or a trophy.key
+    beside it; aes, added to Cargo.toml). Looked for again while the game runs until its list is
+    there, as PS3 games are.
+  - KytyPS5: the game's .ucp and Kyty's _Trophies folder.
+  - Xenia: the profile's <Title ID>.gpd (Title ID from the game's default.xex, its disc image or its
+    Games on Demand folders; else its name), pictures included. (Xenia writes a game's file itself
+    once it's played: until then there's nothing to read.)
+- Ports (trophies/psports.rs, x360ports.rs):
+  - PS3 Recomp ports: the game's TROPHY.TRP, what's won in its trophies\<NPWR>.json (the port's
+    launch.txt / config.toml for where its data is).
+  - PS4 Recomp ports: their exported list or the game's .trp; what's won in their user files.
+  - PS4 Recomp collections (Uncharted: The Nathan Drake Collection, PROTOTYPE Biohazard Bundle):
+    one game in the system, its games' lists each read from the game's own trophyNN.trp (decrypted
+    with whichever of its NP IDs is its own) or the port's exported TrophyFiles, told by their
+    titles (their order differs by region). In Trophy Collection the collection is one row (its own
+    picture, all its trophies' progress); chosen, its games are listed by name, each showing its
+    trophies; a won trophy's pop-up names that game. What's won: the port's run log (last_run.log,
+    "trophy <id> unlocked") for the game its runtime is running (its command line, read from
+    Windows: focus.rs); the log is shared and started again each time, so it's counted while MaXMB
+    is open and kept in the record from then on.
+  - Xbox 360 ports: Sonic Unleashed, Dante's Inferno, LEGO Dimensions, Midnight Club: Los Angeles,
+    Spider-Man: Edge of Time, Blue Dragon (re:Blue), Lost Odyssey, Castlevania: SOTN, Silent Hill:
+    Downpour, Deadly Premonition, Fable II, Naughty Bear, Condemned 2, Project Gotham Racing 4,
+    Crackdown 2, Banjo-Kazooie: Nuts & Bolts (reNut), Skate 3, Gears of War 2 Hollow, and any other
+    ReXGlue port. The list: the port's own, else the one inside the game's default.xex (decrypted
+    and decompressed: lzxd, added to Cargo.toml; kept once read); what's won in each port's file.
+  - Achievements with Gamerscore get their grade from it: under 20 G Bronze, 20 to 49 G Silver,
+    50 G or more Gold. They get the added Platinum, as other stores' games do.
+- The launchers' own records (trophies/launchers.rs):
+  - GOG Galaxy: its gameplay.db (SQLite: rusqlite, added to Cargo.toml) is read first for a GOG
+    game, instead of GOG's servers (no sign-in needed then); watched while the game runs.
+  - Ubisoft Connect: its .spool (what's won) and its cached list (names, pictures; read as UTF-8, a
+    name given as a localization key -- "l1": Watch_Dogs 2's -- read as its text, ®, ™ and © left
+    out). A game's app ID: where Ubisoft Connect installed it, its program in Ubisoft Connect's
+    list, or its own uplay:// shortcut -- never its name.
+  - EA app: its log (EADesktopVerbose.log and .bak): each game's achievement set and each one won
+    after it; the game by where the EA app installed it or its program, never by its name.
+  - A Steam copy of a game whose achievements are only Ubisoft Connect's or the EA app's (Steam has
+    no list of them) takes their records when they're of that copy (by its folder or program). A
+    game with Steam's own list keeps it. Whether Steam has one: Steam's files here or the list
+    kept, else Steam asked once (a game without one marked so for a week).
+- Emulators of the stores (trophies/emus.rs): Ubisoft Connect's (Goldberg, R1, RUNE, LumaPlay: the
+  registry), GOG Galaxy's (Nemirtingas, UniverseLAN), Epic Games' (Nemirtingas), and anadius' LSX
+  emulator (as Steam emulators' files). A Ubisoft game's list: Ubisoft Connect's when it's here,
+  else the same game's on Steam (uplay-steam.json). Offline, a GOG or Epic copy's list is the one
+  kept, what's won read here.
+- Fan patches and Games for Windows - LIVE (trophies/patches.rs): XLiveLessNess (the list in the
+  game's own program, what's won in each profile's achievements.dat; Gamerscore grades), FINAL
+  FANTASY VII's achievement.dat (on Steam's list), Dead Space 2 with MarkerPatch, Alice: Madness
+  Returns with MadnessPatch (their first: their Platinum), The Legend of Zelda: Link's Awakening DX
+  HD (Updated).
+- RetroAchievements:
+  - Emulated games are looked up by console: a game the system recognized with its emulator only
+    takes that console's RetroAchievements game; one labelled by hand takes the account's game of its
+    name first, else its label's console's. Games not played on the account yet are found in the
+    console's list (GetGameList, kept a day) and their list shows with nothing won. The account's
+    games include every game with progress (GetUserCompletionProgress), not only the 50 played last.
+  - A game's subsets with progress on the account ("Title [Subset - ...]") join its list as add-ons,
+    and their achievements pop up while it runs.
+  - Its Platinum keeps the system's own name and description ("<Game> Platinum Trophy", "Unlock all
+    <Game> trophies"), its picture the game's Completed award's (as RetroAchievements draws it),
+    also for a game not started.
+- A PSP, PS2 or PS1 game found by its own files is never taken for a PS3 game: only a PS3 Title ID
+  counts as one (BLUS..., NPUB..., NPIA...: trophies.rs ps3_title_id), in the trophy sync too (a
+  PSP game had been given the only RPCS3 game's list with its trophies won).
+- Trophy pop-ups for games whose trophies another program keeps (emulators, PC ports, recomps,
+  collections, patches, launchers): the game running is looked at again every 6 s, so a file made
+  only by the first trophy won is watched from then on, and that trophy pops up (before: found only
+  at the next start).
+- Account Games are only those of Steam, GOG, RetroAchievements and Epic Games: Ubisoft Connect's
+  and the EA app's records give none (removed from the lists already kept); their games in the
+  system keep their trophies.
+- Not added: Xbox PC; the Xbox catalog site's lists for ports without their game's files (a third
+  party's service).
+
+------------------------------------------------------------------------
+3. Trophies: each copy its own, and which account is read
+------------------------------------------------------------------------
+
+- Copies of one game from different sources each keep their own trophies (their own list and
+  record), never another copy's:
+  - Steam's copy (in a Steam library, or started by Steam's link): Steam's own file for the
+    account, the account, GreenLuma, CreamAPI's in its folder.
+  - An emulated Steam copy (Goldberg / GSE, CODEX, RUNE, SmartSteamEmu, ALI213, Hoodlum,
+    DARKSiDERS, OnlineFix, TENOKE, ColdClient in its folders, or its app ID beside it outside
+    Steam's libraries): its emulators' files only, never the Steam account's. An Epic copy's
+    steam_appid.txt doesn't make it one.
+  - An Epic Games or GOG copy: its store account's (GOG Galaxy's record here); an emulated one
+    (Nemirtingas' Epic or Galaxy emulator, UniverseLAN in its folders): its emulator's files only.
+  - A copy with Steam's list by its name (a GOG or Epic copy whose store gives none, a DRM-free
+    copy): only what's in its own folder, never the Steam account's.
+  The records shared before are split once: the store's copy keeps only what its Steam account
+  showed, an emulated copy starts its own from its files. The store's own copy alone takes its
+  account game's place in Trophy Collection (an emulated copy leaves the account's game listed).
+- The accounts given decide whose local records are read:
+  - Steam's own file of a game: a Steam account given in Linked Accounts (its Steam ID, or the
+    key's with this computer's Steam account): that account's file alone, never another Steam
+    account's on this computer (a game it has no file for: the account asked, with its key). None
+    given: the newest file here, as before.
+  - GOG Galaxy's record: signed in to GOG, that account's record alone; none given: the user who
+    played it last here.
+- Which list a game gets:
+  - A game with a PS3 game's list by its name (an unrecognized PS3 Recomp, an unofficial version):
+    that list alone, with its own record; what the PS3 game's RPCS3 copy won stays that copy's.
+  - Official GOG, Epic Games and RetroAchievements games found here without their account: their
+    own list (Epic's is public: shown, nothing won; GOG Galaxy's record here: read), else no
+    trophies until their account is given -- never Steam's list by their name.
+  - A game whose own store has no list (Epic Games, GOG known through GOG Galaxy's record or a GOG
+    account, an empty GOG Galaxy record): Steam's list by its name when Steam has one. GOG with no
+    account and no GOG Galaxy record here: as last seen, or none until an account is given.
+  - A game whose source couldn't be told (an unofficial version, a recompilation, an Epic copy
+    neither its files nor the Epic account name): Steam's list by its name first, then
+    RetroAchievements', then a PS3 game's by its name.
+  - An emulated console's game: RetroAchievements' list alone (none until its account is given),
+    never Steam's or a PS3 game's by its name.
+- Account games: each account's games listed on their own, each with its own trophies (a game in
+  two accounts: twice, as two lists). A game here takes an account game's place only when it's that
+  store's own copy, RetroAchievements' too; by name only while a game's source isn't known yet.
+- A store's account information erased (a Steam ID, the RetroAchievements key, signed out of GOG
+  or Epic Games): the trophies it said were won are kept as last seen until an account of that
+  store is given again -- the same one: brought up to date; another: that account's own trophies in
+  their place. Official games read only through their store's account keep their source and their
+  list as last seen. Remove All Accounts Information still deletes the saved trophy information:
+  what the accounts said was won goes, what this computer's files showed stays.
+- Games found before: looked at again once, so each gets the source and list above.
+
+
+------------------------------------------------------------------------
+4. Trophy Collection: PlayStation versions, sets, the loading screen and the background sync
+------------------------------------------------------------------------
+
+- PlayStation versions (trophies/exophase.rs): a PC game (Steam, Epic Games, GOG, Ubisoft Connect,
+  EA, their offline copies, the accounts' games) that also came out on PS5, PS4, PS3 or PS Vita
+  takes from that version, found by its name on Exophase (no account), its Platinum (name,
+  description, picture, for the Platinum the system adds; none there: the system's own) and the
+  grade of each trophy with an equivalent there (the same name); the rest stays the PC list's. Its
+  add-on (DLC) packs' trophies are marked as add-ons (out of the Platinum).
+  - Looked for by the game's name in its store (Steam's appmanifest, GOG's goggame info, the Epic
+    Games Launcher's DisplayName, else the account's list by its ID; found once a session), by the
+    Trophy List's name for a game told By Name or changed with Change Trophy List; else its title.
+  - Exophase's search of every platform, up to 3 pages, a next page only while the name isn't on
+    the page; each trophy page read in a hidden window of the system's browser (WebView2, the
+    menus' own browser data): never shown or focused, no taskbar button, its sound off, window.open
+    stopped, only Exophase and Cloudflare's check opened in it, then closed (Exophase's pages
+    refuse plain requests). A challenge page is waited for; no answer in 20 s: 30 minutes' rest;
+    one request every 2 s at least; none while a game runs (logged: how many wait, how long).
+  - A trophy's grade looked for in every attribute of the trophy and what's in it, never its name
+    or description; one that can't be read is written in the log as the page has it.
+  - Looked for during Trophy Collection's loading screen (its bar counts them from the start;
+    Circle Cancel leaves the rest for the next sync): the lists it opens on are already dressed.
+    A match found is kept for good; none found is looked for again after 14 days.
+- Trophy pictures: the largest copy their server has, taken only when it's larger than 64x64 (its
+  size read), else the one the list gives: Exophase's PlayStation pictures (/awards/l/, /awards/m/),
+  the EA app's (-512, -416, -256; gameservices.ea.com allowed). Steam's, RetroAchievements', Epic
+  Games' and GOG's have no other size; nothing is enlarged. One fetched small before is fetched again.
+- Game Settings > Trophies of a game with more than one set (a RetroAchievements game's subsets, a
+  collection's games): a menu, All Trophies (the game's Trophies On / Off) and each set On / Off. A
+  set Off is left out of Trophy Collection, the trophy level, the Platinum and the pop-ups; its
+  trophies stay in the kept list and the record, so On again they're back (game.json "trophySetsOff").
+- Change Trophy List (Game Settings, under Trophies), for a game whose trophy list was found by its
+  name, or with no list when its name was all it could be found by (never for one recognized by its
+  own data: a PS3 game not played yet, an emulator's game):
+  1. "You can change this game's trophy list based on the game title you enter." with the warning
+     under it in yellow ("Warning: If you have earned trophies on this game's current trophy list,
+     they will be deleted if another game's trophy list is recognized by its title."), then
+     "Proceed?": Yes / No.
+  2. "Enter a game title." (filled with the title it's looked up by now): OK, or Circle back.
+  3. "Looking the game up...": the trophy list of that title, looked up as the game's own would be.
+     A list found that isn't the one it has: its list from now on, the title kept (game.json
+     "trophyTitle"). Nothing new found (no list, the same list, no connection, a store not
+     answering): "No new trophy list found" (the error notification and its sound).
+  No art is looked up then: the scraping options look a game up by the title its list was changed
+  to first, then by its own Title.
+- Game Settings > Title is the same for every game and never changes its trophy list: a game whose
+  list was found by its name keeps being looked up by the name it had ("trophyTitle", put in at its
+  first rename). Renamed offline: the name changes at once, the lookup waits for a connection
+  (renamed_pending.json, checked every minute while the system runs).
+- Entering Trophy Collection holds the menus with the loading clock until it opens or its loading
+  screen shows (keys pressed meanwhile left out), and it opens only if its row is still the one
+  chosen and nothing else is open.
+- The sync: each one numbered (one started stops the one before, its lookups too); the games known
+  read at once while the accounts are asked on another thread; the accounts' games kept in memory
+  while nothing changed (the check no longer lists them again); the kept lists compared by a brief
+  under the lock; the bar at most 99% until the lists are taken; a Steam game without achievements
+  on Steam (asked once a week) isn't read again. The check (trophies_sync_needed) logged with its
+  parts' times and the reason.
+- Background trophy sync: once a minute of free time (as the friends' updates), the games whose
+  trophies changed are read in the background (low priority, one worker, 40 ms between games, never
+  while browsing, in a game, in a player or viewer, or during Trophy Collection's own sync, which
+  stops it), and only lists that changed are drawn again. Nothing to read: nothing done.
+
+------------------------------------------------------------------------
+5. Linked Accounts' sign-in windows
+------------------------------------------------------------------------
+
+- A sign-in window (Epic Games, GOG) is shown as the Internet Browser's page: where the browser's
+  page is, with no title bar or borders, not in the taskbar, the browser's screen around it (its
+  title and address bars, the loading clock while a page loads); the pointer kept inside it.
+- The controller drives it as the Internet Browser: pointer, Cross the left button (held: drag),
+  Triangle the right button, right stick scroll, L1 / R1 back / forward, L3 full screen, R3 a
+  screenshot, the music keys, START MaXMB's on-screen keyboard for the field chosen, Circle held (or
+  Esc held) cancels. The keyboard keys bound to buttons work too, except while typing in a field.
+- MaXMB's on-screen keyboard: choosing a text field with Cross opens it, starting with the field's
+  text (never a password's); the sign-in page's picture stays behind it. The text goes straight
+  into that field (the page's own value setter and input events), typed as keys only for a field in
+  a frame; never logged (only how many characters).
+- A page's own windows (Google, Discord, Steam buttons) open in the sign-in window itself, and
+  their window.close() goes back to the sign-in page (they did nothing before).
+- Another program in front: the sign-in window steps aside (cursors, topmost, the clip) and comes
+  back when it's left; the main window no longer takes the front from it.
+- Sign Out deletes the cookies of the store's sites and of the sign-in providers' (Google, YouTube,
+  Discord, Facebook, Apple, Microsoft / Xbox, PlayStation, Steam, Nintendo, Twitch, Amazon, LEGO,
+  hCaptcha; subdomains too), waiting for the cookie store and checking they're gone; logged with
+  counts and sites, never values.
+- A sign-in window's events no longer act on MaXMB's own window (its focus took the front from it;
+  closing it with Circle closed MaXMB's parts); a Circle still held when MaXMB gets the focus back is
+  no longer a new press there; Windows' cursors are put back after a crash during a sign-in.
+- The Internet Browser's local server answers only with the session's token (128 random bits;
+  /ping and /xmb/open excepted, a constant-time compare) and sends no CORS headers: a page in any
+  browser can no longer read the on-screen keyboard's text or act as the helper.
+
+
+------------------------------------------------------------------------
+6. Games and Game Recognition
+------------------------------------------------------------------------
+
+- The games are read once, at the start once signed in (not at the Log In screen too), and only
+  the Games folder's game folders then (no Game Recognition on the source folders). Square (Group
+  Content) and the game menu's Sort By / Group Content read only the Games folder's game folders
+  again (a game gone, one put in by hand: ~8 ms, a second or two before).
+- Game Recognition (Settings): only the source folders and game folders new or changed since it last
+  looked (gamesrc::dir_sig: each file and folder in it, its name, size and date), and the folders
+  of recognized games whose program is gone, are looked through; what it saw is kept
+  (game_sources_seen.json), so after a restart too. A source changed between Games in Folders and
+  Separate Apps is looked through again. Recognized games whose program is gone are listed in the
+  log.
+- RPCS3:
+  - A complete RPCS3 (platforms\qwindows.dll and Qt*Core.dll next to it) is preferred over a lone
+    rpcs3.exe or an old copy in the same folder.
+  - The games installed in the RPCS3 that starts the disc images found (its dev_hdd0\game, its
+    games.yml list) are recognized too when its folder isn't a source itself; an RPCS3 a source
+    folder is inside (its "games" folder added) is found.
+  - RPCS3 (only it) is started without QT_QPA_PLATFORM_PLUGIN_PATH and QT_PLUGIN_PATH (other
+    programs' plugin folders), and without QT_QPA_PLATFORM when it names a platform RPCS3 doesn't
+    have next to it; every other Qt setting reaches it as before (launcher.rs qt_env).
+- Epic Games: a game whose .egstore holds only Epic's manifest (no .mancpn), or is in the folder of
+  its program below the game's, is started through the Epic Games Launcher by its app name
+  (com.epicgames.launcher://apps/<app>?action=launch&silent=true), with its overlay, sign-in and
+  achievements. The link is read from the Epic Games Launcher's own record first (its .item's
+  AppName), add-ons left out (Fortnite's add-on manifest gave a link Epic doesn't start), else the
+  manifest with a program; made again at launch when it changed. With no program for Epic's links
+  in Windows: EpicGamesLauncher.exe given the link; no launcher at all: the game's own program.
+- Deleting a game: its other copies (the same title) are numbered again (the next one takes
+  "Name"), everything that names their folders following them; the list read again with the
+  Games folder only (no Game Recognition); a delete refused or failed shows why ("Only games in
+  this system's Games folder can be deleted", "This game's folder isn't there anymore", "The game
+  couldn't be deleted (a file in it may be in use)"); each delete and refusal in the log.
+- A game renamed: its pictures, video and music move with its folder at once (its icon in Game
+  Information was a broken picture).
+- Games in folders without an icon of their own get the default game icon, as loose ones (an empty
+  frame before); a folder's own picture is never that icon.
+- Game Settings > Game Information: entering a game's settings the first time no longer makes every
+  game's icon in the list beside it jump (the menu made again only when Change Trophy List has to
+  come or go).
+
+
+------------------------------------------------------------------------
+7. Steam Friends and friend cards
+------------------------------------------------------------------------
+
+- The friends' cards are shown as soon as Steam gives the list; the user's own Steam picture is
+  checked first and, changed, downloaded and put in place before the cards; the user's own
+  description is brought up to date afterwards, in the background. A friend's trophy level not
+  counted yet shows the no-level mark until it is.
+- A friends list Steam didn't send (no answer, or a refusal) keeps the list last seen (it kept only
+  your own card), the reason logged; a private list (401 / 403) still shows your card only.
+- PSN / friend cards as the console draws them (capture BF84E470, compared pixel by pixel):
+  - The chosen card's colour 81 % (was 76 %), its light 35 % white at the top down to 8 % at its
+    line (was 48 %).
+  - A row not chosen: no longer faded as a whole; its avatar, its ring and the PS Plus mark at full
+    strength, only its name (40 %), the line under it (36 %) and its status mark (53 %) faded; the
+    avatar's window the chosen card's shape (3.6 px corners, was 12), in a 3 px ring of the card's
+    colour, every avatar's (the default faces and see-through ones too); its status mark, name and
+    line moved onto the capture's pixels.
+  - A see-through avatar (a figure on nothing) on the chosen card: no strip of the card's colour
+    beside it.
+- The cards stay still: a card grows by a size the page works out at each step (always at full
+  quality, never drawn from a smaller copy); its name, game, status mark, message box and diamond
+  fade the same way (--co), never handed between the screen's layers (the half-pixel jumps of the
+  name, its glow and the comment); the name's glow pulses by its strength, at one size; a chosen
+  card moves on whole pixels, across twice as fast as down and its last 3 px a pixel a frame; it
+  grows in 0.3 s (cubic-bezier(.25,.8,.35,1)).
+- The message icon beside a card and the info box's friends and message icons take the Icon Color,
+  Icon Style and Icon Transparency (a theme's own picture when it has one: fitted by its visible
+  part into a square the system's icon takes, whole and the same size with every style), and the
+  PlayStation(R)Plus mark glows with the Glow styles (strongest on the chosen card).
+- A card's avatar shown before (Instant Picture Loading) no longer waits with the loading icon when
+  the section is drawn again; the stock avatars are remembered as the other pictures.
+
+
+------------------------------------------------------------------------
+8. Web requests
+------------------------------------------------------------------------
+
+- curl.exe is asked once what it can do ("curl -V") and compressed answers are asked for only when
+  it can read them: Windows' own curl.exe without them (8.4.0 on the GPD Win) refused every
+  request, so no internet was ever found.
+- Steam Web API refusing the key (429: too many requests, the day's allowance): the system rests
+  from it for 2 minutes, doubling each time it's refused again (up to 15); a good answer ends the
+  rest. The Steam Community pages rest the same way.
+- The connection check asks its two pages at once (the first yes answers; no after both said no or
+  5 s), and a caller arriving during a check waits for its answer.
+- A failed request's log line says what curl.exe said and how long it took: its exit code and what
+  it means (24 of them: the site's name not found, the secure connection not made, the certificate
+  not trusted...), its own message (addresses without their query), or that curl.exe couldn't be
+  started. Once a session: which curl.exe, its features and whether compressed answers are asked
+  for. The game art's own requests and internet check the same.
+
+------------------------------------------------------------------------
+9. PS3 Themes, PS3 Overlays (new) and Custom Themes
+------------------------------------------------------------------------
+
+- "Extract Theme" is now "Extract Full Theme". New, each only when the theme has that part: Extract
+  Icon Set (content\Icon\<name>, the theme's icons but the ones a PS3 theme never replaces, and its
+  music, video and photo album pictures, used only for folders with Theme Folders on), Extract Sound
+  Effect Set (content\Sound Effects\<name>, by the system's sound names), Extract Background
+  (content\Photos\<name>.jpg/png), Extract Mouse Pointers (content\Cursor\<name>: each pointer made a
+  cursor with its tip), Extract PS3 Overlay (content\PS3 Overlay\<name>). Each set gets a .json with
+  its name; extracting again replaces the set made from that theme (a set with the same name
+  otherwise gets "(2)").
+- PS3 Overlay: its scene (scene.json, script.vsmx) and its pictures as PNGs in its Images folder,
+  listed in its .json. A picture deleted there isn't drawn; one changed is drawn as it is now.
+- Theme Settings > PS3 Overlays (under PS3 Themes): the extracted overlays, each with Use This PS3
+  Overlay, Change Name and Delete; the one in use is drawn over the background and the waves
+  (#p3tov), blurred with them.
+- PS3 themes' animations loop between the start and end their theme gives, not over their whole
+  length (the Drake theme's second energy wave no longer snaps back every 5 s).
+- Create Custom Theme keeps, with the theme:
+  - the PS3 Overlay in use (yours, or the one the Custom Theme in use was made with), its whole
+    folder: used, the theme shows its own copy in place of yours (back when the theme is stopped);
+  - the Browser Cursor set in use, its whole folder: its cursors are the browser's unless another
+    Browser Cursor is chosen;
+  - a PS3 theme's Theme Color, Info Box Color and Clock Color, those on when it's made: the colour
+    and the notification box picture, shown in place of a PS3 theme's in use.
+  Logged: the theme made (its file count, the cursor set kept) or why it couldn't be.
+
+
+------------------------------------------------------------------------
+10. Browser Cursor (new)
+------------------------------------------------------------------------
+
+- Theme Settings > Browser Cursor (under Icon Sets): the cursor styles in content\Cursor. The browser
+  and the file pickers use the style chosen; the cursors a style doesn't give stay the system's.
+  Original Cursor: the system's own cursors as a style, bundled.
+- A style's cursors are found:
+  1. in its .crs file, every cursor it names, also the ones the Original Cursor has none of (busy,
+     working in background, help, not allowed, precision, alternate, the four resize arrows,
+     handwriting, location, person; a style without them puts the system's own back);
+  2. then its install file (.inf): every cursor it puts in Windows' "Control Panel\Cursors" (its
+     [Strings] filled in);
+  3. then the Original Cursor's names (arrow, finger, pen, hand, click, grab: .cur, animated .ani,
+     or .png made into a cursor, its tip from the .json "tips");
+  4. then the closest name ("Normal Select", "Link Select", "Text Select", "Grabbing", "Pressed"...).
+  A file already given to one cursor is never taken for another, but a file named as one of the
+  browser's cursors is that one too (Blue Paw's "Pen.ani"). "Crosshair" is read too.
+- Each style's folder has a .json with its name (written, named as its folder, for one that has
+  none). A style without a press or a drag cursor of its own shows its own link cursor while
+  pressing and its own move cursor while dragging.
+- The pressing and dragging cursors go back to the normal ones once the button has been up for
+  0.3 s (they could stay for the session when the page didn't tell); the cursors are put in again
+  after full screen is entered or left.
+
+
+------------------------------------------------------------------------
+11. Internet Browser
+------------------------------------------------------------------------
+
+- No coloured outline round the XMB's LibreWolf window (Windows 11's accent outline: taken away
+  from that window only, as its rounded corners already were), and no link at its bottom left
+  (#statuspanel), as the app shows its own.
+- Another program in front while browsing: the browser lets it be (the pointer no longer held, not
+  on top, Windows' cursors, the taskbar shown without taking the front) and stays behind it; back to
+  the browser, MaXMB comes above the other programs' windows (each put behind it, as Windows refuses
+  to raise a program not in front), the browser above it. No controller or keys meanwhile.
+- The Background Music Box takes a compact form left of the page, clear of it; the screenshot
+  notice and other plain notices sit in the room right of the page, in the notification style.
+- The taskbar is hidden only in full screen.
+
+
+------------------------------------------------------------------------
+12. Icons and sets: Change Name, Delete, Reset to Default Icons and the new Icons options
+------------------------------------------------------------------------
+
+- Icon Sets, Sound Effect Sets, cursor styles and PS3 Overlays: Use, Change Name (the folder and
+  its .json), Delete (after an "Are you sure"). Custom Themes: Change Name too (the .zip and the
+  name in its theme.json). A set in use stays in use under its new name. Saved Theme Presets and
+  Wave Saved Presets: each one opens Use, Change Name, Delete.
+- Icons > Reset to Default Icons (at its end): the Icon Set in use stops, and the PS3 Theme's and
+  Custom Theme's icons are turned off while they're in use (stopped, used again or another chosen,
+  their icons are as they were); a PS3 theme's Theme Icons turned off or on by hand stays so. Saved
+  theme presets keep Theme Settings only, never the themes in use or their icons.
+- Icons > Icon Transparency (new, under Icon Style; On to begin with): Off, every icon drawn fully
+  solid -- the system's, Icon Sets', PS3 themes', Custom Themes', custom sections' pictures, the
+  media players' buttons --: shaded as solid glass, drawn by the reactive glass with nothing seen
+  through it. Kept by Custom Themes and Theme Presets (older ones: On); Reset Theme Settings turns it
+  On. An Icon Set's and a custom section's own Transparency (Icon Effects) are gone.
+- Icons > Theme Icons for Info Box (new, On to begin with): the themes' PlayStation(R)Plus, friends
+  and message pictures in the info box and on the PSN / friend cards, in the Icon Color and Icon
+  Style; Off: the system's own.
+- Icons > Icon Color over Colored Icons (new, Off to begin with): the colored icons (Photo Gallery,
+  PlayStation(R)Network, PlayStation(R)Plus, PlayStation(R)Home, What's New, TV/Video Services'
+  YouTube, PlayStation(R)Home's Modern icon...) drawn as the other icons, in the Icon Color from
+  their glyph (how light each part is), with the Icon Style. The game folders keep Folder Color.
+- Icon Sets:
+  - GIFs play: kept as they are (not made solid, not shaded by Icon Style); Icon Color still
+    applies.
+  - Their Icon Effects (Icon Style On / Off) are gone: a set's icons always take your Icon Style.
+  - PlayStation(R)Home (Modern) can be replaced (pshome_modern.png), as PlayStation(R)Network
+    (Modern) already could; the PS3 game folder is named icon_game_album_default.png, as the other
+    empty folders (item_tex_ps3game_folder.png still read), used as a menu icon only with Theme
+    Folders on.
+  - Vice: PlayStation(R)Plus, PlayStation(R)Network (Modern), PlayStation(R)Home (Modern), Photo
+    Gallery, What's New, My Channels, Sign In, Signing In, Sign Up and the game folder recoloured
+    from the system's own pictures in its two-colour gradients, keeping their light and shade.
+  - Flat Icons: its colored icons and those pictures are the system's own; its own game folder (the
+    folder's outline in white, the controller traced from the system game folder's lines).
+- Reactive Icon Styles: small icons (the info box's friends icon) drawn smooth from the pictures'
+  smaller copies (mipmaps) instead of stepped edges; entering or leaving a menu no longer flashes
+  the icons darker over the wave.
+- Theme Settings: a theme change asked for while the menus are still being drawn for the one before
+  waits for it instead of being left out.
+
+
+------------------------------------------------------------------------
+13. Antialiasing (new) and the media pictures
+------------------------------------------------------------------------
+
+- Pictures that grow when their row or card is chosen (game and trophy icons, photo, music and
+  video pictures, avatars in the Users column, the friend cards' avatar, trophy, PlayStation Plus
+  and message pictures) are made beforehand at the size they're shown at when chosen, in the
+  screen's own pixels (prescale.js): chosen, the picture shown is already that one. Each made
+  smaller in halves, with the smoothest filter; made while the page is idle (the chosen row's
+  first). The friend card's avatar at its chosen card's size, a trophy's at its own, the Users
+  column's avatars at the Triangle menu's zoom, a picture grid's chosen square at its own.
+- Theme Settings > Icons > Antialiasing (new, after Reactive Icons over Background/Overlay; "Smooths
+  the edges of game icons."): 0.00 (none, at first) to 2.00, a step of 0.01 (held, faster). The
+  game icons' copies (their rows in the game sections, Custom Sections and game folders, Game
+  Settings > Game Information, a game's Information screen) are smoothed by that many of their own
+  pixels; from 1.00 up their outline is softened too, so it fades into the background with the rest
+  of the icon. Every other picture gets only its sharp smaller copy. The number changes as you move
+  in its menu; the icons are made again only once one is kept with Cross (Circle puts it back).
+- The copies are saved (smooth.rs, new; the smooth:// address): a picture's copy at its chosen size,
+  one a picture and size, the level it was made at with it (a new level's replaces it), in the Temp
+  folder or with Save Cache in System Directory in Data\cache\smooth. A picture loaded is hidden
+  while its saved copy is read (a moment) and then shown with it, after a restart too; only a
+  picture never shown before appears as it is until its copy is made. A copy still in memory is put
+  in at once, before the picture is drawn (going back to a section, the Friends cards: never blank).
+  The copies of pictures changed or gone are deleted at start, the ones made for another screen
+  size once the screen size has settled (5 s after the start, 3 s after a resize), and Delete All
+  Cache deletes them all. The pictures themselves are never written.
+- The Information screens' pictures (a game's, Trophy Collection's game and trophy) get their copy
+  too; a game's icon is kept while the details scroll (no flash moving up or down).
+- Instant Picture Loading (Power Save Settings, new, On to begin with; "Off: Gives a performance
+  boost to slower computers."): the pictures of the rows already shown (the last 300) are kept
+  loaded with their shape, so a section drawn again shows them at once (no loading icon, no frame
+  changing shape); Off, each loads again. Menu Blur's description: "Off: Gives a performance boost
+  to slower computers."
+- Song covers in a folder of more than 15 songs: the chosen song's full cover and its copy are put
+  in together, once (the small copy kept when it's already as big as shown), and a song left goes
+  back to its small copy the same way, never blank.
+- No broken picture sign anywhere: a picture from the computer that can't be shown (gone, unreadable)
+  keeps the loading icon -- the XMB's rows, the grids and pickers (a game's "From the ... Folder"
+  grids, the Intro Icon / Title's, the playlists', Choose an Image: with the section's icon in its
+  middle), the friend cards' avatars, Trophy Collection's pictures --; elsewhere a picture alone in
+  its box shows the loading icon in it, one that isn't is hidden. A trophy pop-up's picture that
+  can't be read shows its grade's picture.
+
+
+------------------------------------------------------------------------
+14. Display Settings: Resolution in full screen
+------------------------------------------------------------------------
+
+- In full screen the screen itself is set to the resolution chosen (display.rs, new: Windows'
+  display mode, ChangeDisplaySettingsExW with CDS_FULLSCREEN, as games in exclusive full screen
+  do), at the current refresh rate when it has it, so the whole system is drawn at it. Windows' own
+  resolution comes back when leaving full screen, choosing Native, switching to another window or
+  a game, or closing the system (Windows also undoes it if the system's process ends). Back in the
+  window, it's set again. Only a resolution the screen or its graphics driver offers (above the
+  screen's own: NVIDIA DSR or AMD VSR turned on); another leaves the screen as it is, and only the
+  wave and a PS3 theme's background are drawn at it, as before (logged with the ones offered).
+- Windowed: the window's size, as before (at most 97% x 90% of the screen).
+
+------------------------------------------------------------------------
+15. Waves and visualizers
+------------------------------------------------------------------------
+
+- The Original wave's timing check (ps3wave/original.js _watch, the start's limit) leaves out the
+  time the page is busy with other work (its long tasks: the library read at the start, a long song,
+  menus built); busy for more than a quarter of the time, the check starts over. A wave marked failed
+  for being slow by an older version is tried again once (settings.graphics.slowRecheck).
+- On a computer where the Original wave has run well, a failure at a start (just after the computer
+  started, busy) is no longer saved: it's tried again 60 s later and at the next start (the wave was
+  left on linkev until Original was chosen again).
+- linkev's wave over a picture or a PS3 theme: drawn premultiplied, so no dark band under the wave
+  and its fill (also blurred), sparkles in their own colour and without a white outline; behind a
+  blurred menu the sparkles are drawn as always, only the blur softening them.
+- Blur at once: the background, overlays and waves no longer animate their blur (a changing blur
+  repaints every layer each frame).
+- Canyon is drawn at the size the app is shown at, in the screen's own pixels (and at the Resolution
+  chosen), instead of at most 1920x1080; its blur worked out from a 1080-line copy above 1080 lines,
+  so the picture is the same, only sharper. Too slow at that size (under 50 frames a second for 3 s
+  while the app isn't busy): drawn at 1080 lines from then on (logged). A slow frame catches up to
+  15 steps (was 4), so the visualizer no longer falls behind the music.
+- Earth: no glare from a sun outside the shot, no broad sheen of the sea against the light, the
+  clouds' light fading in softly at the terminator, the stars at one density and level of detail
+  over the whole sky, darker; a camera flight that ends before the song does is followed by another
+  at random (it stayed still at its end).
+- The Original wave with the waves off: the sparkles show again (none came: they're given off by
+  the wave's moving sheet, which stopped with the waves), in a level band across the middle of the
+  screen, split evenly above and below, as linkev's (the sheet still moves, not drawn, while the
+  sparkles are on; each of its columns centred and its spread evened out: original.js _levelCtrl).
+  With the sparkles off too, it stops as before.
+- The log: "wave: the Original wave is ready, N ms" / "... stopped (why): linkev's is used".
+
+
+------------------------------------------------------------------------
+16. Media
+------------------------------------------------------------------------
+
+- Order: photos inside folders (By Album) and loose ones by name, as videos (numbers by value: "2"
+  before "10"); a month's or a year's photos and a month's videos newest first, by their file's
+  date; the Screenshots folder newest first. Choosing a User's picture lists them the same way.
+- Square in Music / Photo / Video: the list read last is regrouped while its folder is the same,
+  else only that folder is read; the source folders aren't walked for new files.
+- media:// (new, in place of Tauri's asset:// for the computer's files): each request on its own
+  thread, by range (206, 2 MB at most a time), so a read that waits (a sleeping drive waking up at
+  the next song, a busy disk) no longer holds the window and the menus. A read over 500 ms is logged.
+- Songs in a format the webview can't play (WMA, ATRAC, DSD) in the background music: played from
+  their decoded WAV when it's there (also from an earlier session, found without holding the music
+  up), or decoded within 2 seconds; otherwise skipped, its decoding stopped and what it made deleted
+  (decoded only when asked: Preload All Songs, or the Music Player). Decoding no longer runs on the
+  window's thread; one song at a time. Preload All Songs and the Music Player's decoding change the
+  background music's list in place (nothing reshuffled). A single song chosen: its WAV found or
+  decoded before it starts.
+- Songs converted to .wav are written as "<name>.part.wav" and renamed when done (a close in the
+  middle left a cut song); covers and their pointers written whole.
+- Background music: only a song that really can't be played is skipped (a song whose start was
+  stopped by a pause -- the window left, a game's music, a player opened, a drive waking -- was
+  skipped too, and plays when the music continues now); Previous onto a song that can't play goes on
+  back to the one before. Each skip logged with why and where the music went.
+
+
+------------------------------------------------------------------------
+17. Background music: its keys and the Background Music Box (new)
+------------------------------------------------------------------------
+
+- Background music keys (Change Keybinds): F7 Music: Previous (the song's start, or the song before
+  in its first 3 seconds), F8 Music: Pause / Continue, F9 Music: Next (one song alone: Previous and
+  Next start it again). Anywhere in the system, the Internet Browser too, but not in the Music Player
+  or the Video Player. A song paused with F8 stays paused until it's continued or another song is
+  chosen. A song that takes more than a moment to start shows the clock's hands sweeping round (in
+  the XMB, the menus wait for it; over a menu, a dialog, the Photo Viewer or the browser: the clock
+  alone at the top right); the other buttons are never held up by it.
+- A song left (Next / Previous, another list) is let go of, its file too: it went on being read in
+  the background while the next one loaded. The same for a game's own music.
+- Music Settings > Background Music Box Visibility (under Select Background Music, On by default):
+  "Show the current background song's information on the top left when available."
+  - The box (bgmbox.js, new): the info box mirrored, open on the left from the screen's edge, its
+    outline, fill and glow in the Info Box Color, its text in the Text Color, its shadows as the
+    Date and Time Shadows; the song's cover (or the music icon), its name over "Artist / Album",
+    the Music Player's own Play / Pause / Previous / Next button for the music key pressed (in the
+    Icon Style and Icon Color, drawn beforehand so it's never late), and the time (its time so far
+    see-through, its length solid; the "/" and the length hidden when not known).
+  - As long as its text needs, up to the middle of the screen; a longer name or artist line scrolls,
+    its letters and their shadows never cut. Its right edge slides to a new length as the info box
+    grows.
+  - Shown when a music key is pressed, the song changes in any way, Background Music is turned On or
+    a background music chosen: slides in, stays 4 s (again for each change while it's there),
+    slides out. Shown everywhere the background music is heard (the menus, dialogs, Select
+    Background Music, the Photo Viewer; in the Internet Browser in its compact form); never before or
+    during the intro, logged out, in the Music Player, the Video Player or a game.
+
+
+------------------------------------------------------------------------
+18. Songs and videos one after another with no wait
+------------------------------------------------------------------------
+
+- Background music, the Music Player and the Video Player: the song / video next to the one playing
+  (the next one, and the one before) is loaded beforehand, only its start, a moment after the one
+  playing starts, and the next one starts at once from it. Never more than 3 kept; the one left kept
+  for going back while it's next to the one playing, any other let go of with its file. With Shuffle
+  the next song is chosen beforehand. The visualizers carry on with the next song straight away. A
+  video that needs a playable copy made first isn't loaded beforehand (mediapool.js, new).
+
+------------------------------------------------------------------------
+19. Menus
+------------------------------------------------------------------------
+
+- Pictures grow smoothly and come to rest still: a growing picture (.art-frame, a square avatar in a
+  row) is drawn at its size in between by a scale set frame by frame on its own curve (no 2-pixel
+  steps), and at rest sits on whole pixels (its frame's size rounded to an even number of screen
+  pixels, --px1 / --px2; sizes change by up to a pixel: a trophy 157 -> 158 px). Trophy
+  Collection's chosen game and trophy rows on whole pixels too (the banner's pixel jump to the left
+  as it stopped).
+- Rows move between pixels on a layer of their own (name, details and picture together, as one
+  picture) and are given back to the page once under 0.05 px from their place: no pixel-at-a-time
+  jitter as a row stops.
+- Going into a menu and back: the rows not chosen shrink to the faint icons beside the opened list
+  and grow back as they move, instead of jumping to their new size; going back, the list's other
+  rows come back from those faint icons with the pictures they showed (they went away for a moment,
+  then loaded anew), and the chosen game's banner is at its chosen size at once.
+- Choosing an avatar / photo for a User: the rows glide to place as the XMB's lists do (the same ease
+  and hold speed).
+- Users > Information > icon > Select from [Photo]: a picture still loading shows the loading icon
+  with the Photo section's icon in its middle.
+- Confirm: an optional yellow warning and a last line under its message (ui-pickers.js).
+
+
+------------------------------------------------------------------------
+20. Stability
+------------------------------------------------------------------------
+
+- Tauri updated: tauri 2.13.1, tauri-runtime-wry 2.14.0, wry 0.58.2, tao 0.38.0, tauri-plugin-dialog
+  2.9.0, tauri-plugin-autostart 2.7.0 (Rust 1.92 needed). Tauri's own fix of a race in it (#15411:
+  its main-thread context counted without atomics as app handles were copied and dropped on many
+  threads at once) ends the heap corruption (STATUS_HEAP_CORRUPTION) after a long time with many
+  threads (trophies in the background, friends, media). Checked with a test making 1.5 million
+  handle copies on 8 threads: on 2.11 it crashed about one run in eight, on 2.13 never.
+- The window's thread no longer gets stuck when a game ends: the front is handed only to a window
+  that answers (a closing emulator's window held it), a minimized window restored without waiting;
+  every 2 s the window's thread is asked to answer, 3 s without is logged as an ERROR (with what's in
+  front) and how long once it answers.
+- WebView2's options worked out once a run: changing VSync at runtime made the trophy pop-up's and
+  the hidden Exophase page's windows fail until a restart.
+- A crash still writes its [CRASH] line in the log (its code, the program file it happened in and
+  the calls that led to it); no crash dumps (a second copy of MaXMB opening its memory is what
+  Windows Defender takes for password theft: it quarantined MaXMB and stopped the programs it starts).
+
+
+------------------------------------------------------------------------
+21. Logs
+------------------------------------------------------------------------
+
+- On by default, no option: Game Recognition (sources, new games, what each was recognized as and
+  where it was found, ms), games put in the Games folder by hand, the game library read (games, ms),
+  each media library read (files of how many, a file that couldn't be read, a cover or small copy
+  that couldn't be made), the menus built, signing in, the wave, the emulator started for a game
+  (its arguments and folder; for RPCS3 its Qt files and any QT_ variables), Steam Friends (the list
+  read, cards ready, own picture checked, trophy levels counted, each friend's picture,
+  description, colour, privacy and level, named by their Steam name and ID), account games.
+- Each game's trophies, each time they're read (once a session when unchanged): its name, what Game
+  Recognition said it is, its source (with its ID there and which copy), the connection (Automatic,
+  By Name and the name matched where, or Account), its files read, the addresses asked and their
+  answers, how many trophies and how many won; a game with none: why. Each rename and Change Trophy
+  List, and the trophy pictures fetched.
+- Game art: Steam's pictures and the game art databases' per game (put in, kept, not found, which
+  address answered what).
+- Every request that fails, wherever it's made, with what it was for, the address (without its query
+  -- keys and tokens -- and a GOG user's ID) and what its answer means (404, 429, 401 / 403, 5xx, no
+  answer), with curl.exe's own words (section 8).
+- When the page is slow to answer (a key reaching it late, or busy over 250 ms): a WARN "menus" line
+  with what the system did in the 10 s before (one every 2 s at most).
+- A line takes about 3.5 microseconds to write; the menus' lines go to the back end together. Up to
+  20 MB a session (was 5).
+
+
+------------------------------------------------------------------------
+22. Clean up and tests
+------------------------------------------------------------------------
+
+- Unused code removed: the log_write command, p3tbg.js's "showing" getter, iconshade.js
+  shadeCacheSize / shadeCacheInfo, xmb-shared.js folderFitInfo, focus.rs's ShowWindow declaration;
+  Game Recognition's whole-search function kept for the tests only; build warnings fixed.
+- Split into smaller files, nothing changed in what they do (checked item by item, the build's
+  warnings and the Windows check the same): browser.rs (2461 lines -> 381) into browser/setup.rs,
+  server.rs, launch.rs, pickers.rs, win.rs, signin.rs; gamesrc.rs (2326 -> 482) into
+  gamesrc/shortcuts.rs, launchers.rs, sync.rs, discs.rs, win.rs; the tests of themes.rs,
+  steamfriends.rs, gameart.rs, focus.rs, medialib.rs and trophies/psports.rs in files of their own.
+- Tests: every new console and emulator (emu.rs, emu/discs.rs, gamesrc), every trophy source (16
+  kinds winning trophies one after another, the Platinum last, no repeat pop-ups, the record kept,
+  add-ons alone), each copy's own trophies and the accounts' permutations, the PlayStation versions,
+  the trophy lists kept consistent with the app running (trophies/app_tests.rs, under xvfb with
+  XMB_APP_TEST=1), the background sync, the Internet Browser's parts (a whole session with a stand-in
+  LibreWolf; every function that runs outside Windows), the sign-in windows (cookies, a page's own
+  windows), media:// by range, the smoothed copies' lifetime (kept, replaced, moved with Save Cache
+  in System Directory, other screen sizes, made the way before), web requests (curl's features and
+  messages, the connection check), RPCS3's Qt settings, cursor styles, PS3 themes' parts, the
+  folders' capital letter, a copy deleted, Tauri's handles on many threads. A test allocator
+  (test_alloc.rs) counts the heap and can guard freed blocks.
+
+
+------------------------------------------------------------------------
+23. Project files
+------------------------------------------------------------------------
+
+- content\cursor and content\data are content\Cursor and content\Data, as the other folders: ones
+  named in lowercase take the capital at the first start ("Original Cursors" is "Original Cursor").
+- New: src-tauri/src display.rs, smooth.rs, emu.rs, emu/discs.rs, gamesrc/discs.rs,
+  trophies/local.rs, launchers.rs, emus.rs, patches.rs, psports.rs, x360ports.rs, exophase.rs,
+  browser/signin.rs; src/js bgmbox.js, mediapool.js, prescale.js; content\Cursor (Original
+  Cursor).
+- Cargo.toml: rusqlite, aes, ruzstd, lzxd; image's ico feature; tauri 2.13, tauri-plugin-dialog 2.9,
+  tauri-plugin-autostart 2.7, rust-version 1.92. package.json: @tauri-apps/api ~2.13.0,
+  plugin-dialog ~2.9.0, plugin-autostart ~2.7.0 (cli 2.13.1).
+- tauri.conf.json CSP: media: and smooth: (and thumb: for the page's reads) allowed.
+- Version 2.0.0 -> 2.1.0 (package.json, package-lock.json, src-tauri/Cargo.toml,
+  src-tauri/Cargo.lock, src-tauri/tauri.conf.json, the browser preview's app_info in api.js).
+
+
 2.0.0:
 
 

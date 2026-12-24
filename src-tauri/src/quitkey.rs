@@ -100,6 +100,7 @@ pub fn quit_now(app: &AppHandle) {
     let a = app.clone();
     let (tx, rx) = std::sync::mpsc::channel();
     std::thread::spawn(move || {
+        crate::display::on_exit();
         crate::cursorlock::release_now();
         crate::browser::on_app_exit(&a);
         crate::maybe_cleanup_temp(&a);

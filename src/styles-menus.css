@@ -51,6 +51,9 @@
    and an X Enter / O Back footer at the bottom. */
 .confirm { text-align: center; }
 .confirm-title { font-size: 2.13vh; font-weight: 400; line-height: 3vh; margin-bottom: 4.1vh; white-space: pre-line; text-shadow: 0 1px 8px rgba(0,0,0,0.5); }
+/* a warning right under the message, in the preloads' warning yellow; then, after a blank line, its last line */
+.confirm-warn { display: block; color: #ffd11a; font-weight: 600; }
+.confirm-after { display: block; margin-top: 3vh; }
 .confirm-opts { display: flex; justify-content: center; gap: 6.25vw; }
 .confirm-opt { font-family: var(--ui-font); font-size: 2.3vh; line-height: 3vh; color: var(--text); background: none; border: none;
   cursor: pointer; opacity: 0.75; padding: 0; transition: opacity .2s ease; }
@@ -108,9 +111,11 @@
 .avpick-av { width: 100%; height: 100%; object-fit: cover; display: block; opacity: 1; }
 /* (Photo Gallery: a picture still loading -- the media loading icon, the Photo section's icon in
    its middle, at the sizes of a list's row --; its picture and the webview's broken picture sign hidden) */
-.photogrid .avpick-cell.av-wait::before { height: 4.45vh; transform: translate(-50%, -50%); }
+.photogrid .avpick-cell.av-wait::before, .avpick-cell.pg-wait.av-wait::before { height: 4.45vh; transform: translate(-50%, -50%); }
 .pg-flat { display: none; }
-.photogrid .avpick-cell.av-wait > .pg-flat { display: block; position: absolute; left: 50%; top: 50%; height: 4.15vh; aspect-ratio: 1; transform: translate(-50%, -50%);
+/* (Choose an Image from the Photos folder, and the grids of the computer's pictures -- a game's
+   Icon / Background / Video / Music, the playlists' -- the same) */
+.avpick-cell.av-wait > .pg-flat { display: block; position: absolute; left: 50%; top: 50%; height: 4.15vh; aspect-ratio: 1; transform: translate(-50%, -50%);
   z-index: 3; pointer-events: none; background: var(--icon-flat, var(--icon-color, #fff));
   -webkit-mask: var(--sec-flat) center / contain no-repeat; mask: var(--sec-flat) center / contain no-repeat; }
 .avpick-cell.sel::after { content: ""; position: absolute; inset: -0.8vh; border: 0.3vh solid rgba(255,255,255,0.42); border-radius: 0.9vh;

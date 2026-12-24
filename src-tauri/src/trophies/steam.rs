@@ -213,15 +213,18 @@ pub(super) fn local_id_from(text: &str) -> Option<String> {
     if accts.len() == 1 { return Some(accts[0].0.clone()); }
     accts.iter().filter(|a| a.3 > 0).max_by_key(|a| a.3).map(|a| a.0.clone())
 }
-pub(super) fn steam_user_file(appid: &str, steam_id: &str) -> Option<PathBuf> {
-    let dir = steam_stats_dir()?;
+/// Steam's own file of a game's achievements won: the Steam account given in Linked Accounts
+/// (its Steam ID) -- that account's alone, never another one's on this computer --; none given,
+/// the newest one here (whoever played it last).
+pub(super) fn steam_user_file(appid: &str, steam_id: &str) -> Option<PathBuf> { steam_user_file_in(&steam_stats_dir()?, appid, steam_id) }
+pub(super) fn steam_user_file_in(dir: &Path, appid: &str, steam_id: &str) -> Option<PathBuf> {
     if let Ok(id) = steam_id.parse::<u64>() {
         let acc = id.saturating_sub(76561197960265728);
         let p = dir.join(format!("UserGameStats_{acc}_{appid}.bin"));
-        if p.is_file() { return Some(p); }
+        return Some(p).filter(|p| p.is_file());
     }
     let suffix = format!("_{appid}.bin");
-    fs::read_dir(&dir).ok()?.flatten().map(|e| e.path())
+    fs::read_dir(dir).ok()?.flatten().map(|e| e.path())
         .filter(|p| p.file_name().map(|n| { let n = n.to_string_lossy(); n.starts_with("UserGameStats_") && n.ends_with(&suffix) }).unwrap_or(false))
         .max_by_key(|p| fs::metadata(p).and_then(|m| m.modified()).ok())
 }
@@ -230,7 +233,29 @@ pub(super) fn steam_user_file(appid: &str, steam_id: &str) -> Option<PathBuf> {
 /// SteamEmulators.cs, ported; the places and names Achievement Watcher looks
 /// in added: CreamAPI, SmartSteamEmu's stats.bin, ALI213, Hoodlum, DARKSiDERS,
 /// RLD!/3DM, the Catherine-style steam_api.ini, a moved Documents folder).
-pub(super) fn emu_files(appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
+#[cfg(test)]
+pub(super) fn emu_files(appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> { emu_files_in(appid, dirs, true) }
+/// How a copy of a Steam game is played, which decides whose trophies it shows (each copy its own):
+/// Steam itself (Steam's file for the account, the account, GreenLuma, CreamAPI's in its folder), a
+/// Steam emulator (the emulators' files: the ones kept by its app ID and its own), or neither -- a copy
+/// from another store or a DRM-free one with Steam's list by its name -- (only what's in its own folder).
+#[derive(Clone, Copy, PartialEq, Debug)]
+pub enum SteamCopy { Steam, Emu, Other }
+pub(super) fn steam_copy(dirs: &[PathBuf]) -> SteamCopy {
+    // (started by Steam's own link, no folder of its own: Steam's)
+    if dirs.is_empty() { return SteamCopy::Steam; }
+    if copy_has_emu("steam", dirs) { return SteamCopy::Emu; }
+    // (a copy Epic Games installed with Steam's list by its name: another store's)
+    if dirs.iter().any(|d| d.join(".egstore").is_dir()) { return SteamCopy::Other; }
+    let lib = |d: &PathBuf| d.display().to_string().to_lowercase().replace('/', "\\").contains("\\steamapps\\common\\");
+    if dirs.iter().any(lib) { return SteamCopy::Steam; }
+    // (outside Steam's libraries, its app ID beside it: an offline copy, an emulator's)
+    if dirs.iter().any(|d| steam_appid_near(d).is_some()) { return SteamCopy::Emu; }
+    SteamCopy::Other
+}
+/// The emulators' files of a game: with `global`, the ones kept by its app ID wherever its copy is
+/// (an emulated copy's); else only its own folders'.
+pub(super) fn emu_files_in(appid: &str, dirs: &[PathBuf], global: bool) -> Vec<PathBuf> {
     let env = |v: &str| std::env::var(v).ok().map(PathBuf::from);
     // (the names an emulator's file can have inside its game's folder)
     const NAMES: [&str; 11] = ["achievements.json", "achievements.ini", "Achievements.ini", "achiev.ini", "stats.ini", "Achievements.Bin",
@@ -243,6 +268,8 @@ pub(super) fn emu_files(appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
             for n in NAMES { v.push(s.join(n)); }
         }
     };
+    // (FINAL FANTASY VII's own achievement.dat, trophies/patches.rs)
+    if appid == "39140" { for d in dirs { if let Some(f) = ff7_file(d) { v.push(f); } } }
     let mut bases: Vec<PathBuf> = Vec::new();
     if let Some(a) = env("APPDATA") {
         for g in ["Goldberg SteamEmu Saves", "GSE Saves", "SmartSteamEmu", "EMPRESS", "CreamAPI"] { bases.push(a.join(g)); }
@@ -253,7 +280,8 @@ pub(super) fn emu_files(appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
         for g in ["CODEX", "RUNE", "EMPRESS"] { bases.push(docs.join("Steam").join(g)); }
         bases.push(docs.join("EMPRESS")); bases.push(docs.join("OnlineFix"));
     }
-    if let Some(l) = env("LOCALAPPDATA") { bases.push(l.join("SKIDROW")); }
+    // (anadius' LSX emulator keeps them as Achievement Watcher reads them: %LOCALAPPDATA%\anadius\LSX emu\achievement_watcher\<app ID>)
+    if let Some(l) = env("LOCALAPPDATA") { bases.push(l.join("SKIDROW")); bases.push(l.join("anadius").join("LSX emu").join("achievement_watcher")); }
     let mut docs: Vec<PathBuf> = documents_dir().into_iter().collect();
     if let Some(h) = env("USERPROFILE") { let d = h.join("Documents"); if !docs.contains(&d) { docs.push(d); } }
     for d in &docs { for g in ["SKIDROW", "SkidRow", "DARKSiDERS"] { bases.push(d.join(g)); } }
@@ -261,9 +289,11 @@ pub(super) fn emu_files(appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
         // (RLD! / 3DM: %ProgramData%\Steam\<any>\<appid>)
         if let Ok(rd) = fs::read_dir(pd.join("Steam")) { for e in rd.flatten() { bases.push(e.path()); } }
     }
-    for b in &bases { in_dir(&b.join(appid), &mut v); }
-    // (TENOKE set to keep its files in the user's folder: %APPDATA%\TENOKE\<app ID>)
-    if let Some(a) = env("APPDATA") { tenoke_files(&a.join("TENOKE").join(appid), 0, &mut v); }
+    if global {
+        for b in &bases { in_dir(&b.join(appid), &mut v); }
+        // (TENOKE set to keep its files in the user's folder: %APPDATA%\TENOKE\<app ID>)
+        if let Some(a) = env("APPDATA") { tenoke_files(&a.join("TENOKE").join(appid), 0, &mut v); }
+    }
     for d in dirs {
         // Goldberg's saves kept in the game's own folder (steam_settings\local_save.txt)
         if let Ok(t) = fs::read_to_string(d.join("steam_settings").join("local_save.txt")) {
@@ -293,7 +323,7 @@ pub(super) fn tenoke_files(d: &Path, depth: usize, v: &mut Vec<PathBuf>) {
     }
 }
 /// Windows' Documents folder, wherever it was moved (OneDrive...).
-pub(super) fn documents_dir() -> Option<PathBuf> {
+pub(crate) fn documents_dir() -> Option<PathBuf> {
     static D: Mutex<Option<Option<PathBuf>>> = Mutex::new(None);
     let mut g = D.lock().unwrap();
     if let Some(d) = g.clone() { return d; }
@@ -473,6 +503,9 @@ pub(super) fn parse_time(s: &str) -> i64 {
 /// An emulator's file: achievement API name → when it was won.
 pub(super) fn parse_emu(path: &Path) -> HashMap<String, i64> {
     let mut out = HashMap::new();
+    if path.file_name().map(|n| n.eq_ignore_ascii_case("achievement.dat")).unwrap_or(false) {
+        return fs::read(path).map(|b| ff7_won(&b)).unwrap_or_default();
+    }
     if path.file_name().map(|n| n.eq_ignore_ascii_case("stats.bin")).unwrap_or(false) {
         return fs::read(path).map(|b| parse_sse(&b)).unwrap_or_default();
     }
@@ -568,11 +601,19 @@ pub(super) fn steam_web_schema(tdir: &Path, appid: &str, web: bool) -> Vec<Steam
     let file = tdir.join("schemas").join(format!("steam_{}.json", safe(appid)));
     let old = fs::read_to_string(&file).ok().and_then(|t| serde_json::from_str::<Value>(&t).ok());
     let age = fs::metadata(&file).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).unwrap_or(Duration::MAX);
-    // (offline: what's kept, however old)
-    let v = if old.is_some() && (!web || age < Duration::from_secs(7 * 86400)) || !web { old } else {
+    // (offline: what's kept, however old; a game Steam has no list for -- asked in the last 7 days --:
+    // not asked again before then)
+    let v = if old.is_some() && (!web || age < Duration::from_secs(7 * 86400)) || !web || (old.is_none() && steam_none(tdir, appid)) { old } else {
         match net::get_json(&format!("https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/?appid={}&language=english", net::enc(appid)), &[]) {
-            Some(v) if v["response"]["achievements"].is_array() => {
+            Some(v) if v["response"]["achievements"].as_array().map(|a| !a.is_empty()).unwrap_or(false) => {
                 let _ = fs::create_dir_all(file.parent().unwrap()); let _ = fs::write(&file, v.to_string()); Some(v)
+            }
+            // (Steam answered, with no list: the game has no achievements -- marked so for 7 days, as
+            // steam_has_list does --)
+            Some(v) if v["response"].is_object() => {
+                let _ = fs::create_dir_all(file.parent().unwrap());
+                let _ = fs::write(none_file(tdir, appid), b"");
+                old
             }
             _ => old,
         }
@@ -588,7 +629,33 @@ pub(super) fn steam_web_schema(tdir: &Path, appid: &str, web: bool) -> Vec<Steam
     })).collect()).unwrap_or_default()
 }
 
-pub(super) fn steam_set(tdir: &Path, acc: &Accounts, appid: &str, dirs: &[PathBuf], web: bool) -> Option<Vec<Trophy>> {
+fn none_file(tdir: &Path, appid: &str) -> PathBuf { tdir.join("schemas").join(format!("steam_{}.none", safe(appid))) }
+/// Steam answered in the last 7 days that it has no list of a game's achievements.
+pub(super) fn steam_none(tdir: &Path, appid: &str) -> bool {
+    fs::metadata(none_file(tdir, appid)).and_then(|m| m.modified()).ok().and_then(|m| m.elapsed().ok()).map(|a| a < Duration::from_secs(7 * 86400)).unwrap_or(false)
+}
+/// Whether Steam has a list of a game's achievements: Steam's own files here or the list kept,
+/// else Steam asked (online; a game without one marked so for a week). None: not known (offline,
+/// no answer).
+pub(super) fn steam_has_list(tdir: &Path, appid: &str, online: bool) -> Option<bool> {
+    if !steam_web_schema(tdir, appid, false).is_empty() { return Some(true); }
+    let local = steam_stats_dir().map(|d| d.join(format!("UserGameStatsSchema_{appid}.bin"))).and_then(|p| fs::read(p).ok());
+    if local.map(|b| !steam_local_schema(&b, appid).is_empty()).unwrap_or(false) { return Some(true); }
+    let none = none_file(tdir, appid);
+    if steam_none(tdir, appid) { return Some(false); }
+    if !online { return None; }
+    let v = net::get_json(&format!("https://api.steampowered.com/IPlayerService/GetGameAchievements/v1/?appid={}&language=english", net::enc(appid)), &[])?;
+    if !v["response"].is_object() { return None; }
+    let _ = fs::create_dir_all(tdir.join("schemas"));
+    if v["response"]["achievements"].as_array().map(|a| !a.is_empty()).unwrap_or(false) {
+        let _ = fs::write(tdir.join("schemas").join(format!("steam_{}.json", safe(appid))), v.to_string());
+        return Some(true);
+    }
+    let _ = fs::write(&none, b"");
+    Some(false)
+}
+
+pub(super) fn steam_set(tdir: &Path, acc: &Accounts, appid: &str, dirs: &[PathBuf], web: bool, copy: SteamCopy) -> Option<Vec<Trophy>> {
     let local_schema = steam_stats_dir().map(|d| d.join(format!("UserGameStatsSchema_{appid}.bin")))
         .and_then(|p| fs::read(p).ok()).map(|b| steam_local_schema(&b, appid)).unwrap_or_default();
     let mut list = steam_web_schema(tdir, appid, web);
@@ -598,19 +665,23 @@ pub(super) fn steam_set(tdir: &Path, acc: &Accounts, appid: &str, dirs: &[PathBu
     // which are won: Steam's own files, the emulators', the account (key)
     let mut won: HashMap<String, i64> = HashMap::new();
     fn add_to(won: &mut HashMap<String, i64>, api: String, t: i64) { let e = won.entry(api).or_insert(t); if *e == 0 || (t > 0 && t < *e) { *e = t; } }
-    if let Some(f) = steam_user_file(appid, &acc.steam_id) {
+    // (each copy its own: Steam's file and the account for Steam's copy, the emulators' files for an
+    // emulated one, only its own folder's for another)
+    let own = copy == SteamCopy::Steam;
+    let emu = emu_files_in(appid, dirs, copy == SteamCopy::Emu);
+    if let Some(f) = steam_user_file(appid, &acc.steam_id).filter(|_| own) {
         if let Ok(b) = fs::read(f) {
             let names: HashMap<(i64, i64), String> = local_schema.iter().map(|(k, a)| (*k, a.api.clone())).collect();
             for (k, t) in steam_local_unlocks(&b) { if let Some(n) = names.get(&k) { add_to(&mut won, n.clone(), t); } }
         }
     }
-    for f in emu_files(appid, dirs) { for (k, t) in parse_emu(&f) { add_to(&mut won, k, t); } }
-    for (k, t) in greenluma_won(appid) { add_to(&mut won, k, t); }
+    for f in &emu { for (k, t) in parse_emu(f) { add_to(&mut won, k, t); } }
+    if own { for (k, t) in greenluma_won(appid) { add_to(&mut won, k, t); } }
     // (what this computer shows; the rest is the account's: see ACCT_WON)
     let here: HashSet<String> = won.keys().cloned().collect();
     // (the account asked only for a game with nothing on this computer: Steam keeps its own
     // file up to date, and an emulator's is the game's own)
-    if web && !acc.steam_key.is_empty() && !acc.steam_id.is_empty() && here.is_empty() && steam_user_file(appid, &acc.steam_id).is_none() && emu_files(appid, dirs).is_empty() {
+    if own && web && !acc.steam_key.is_empty() && !acc.steam_id.is_empty() && here.is_empty() && steam_user_file(appid, &acc.steam_id).is_none() && emu.is_empty() {
         if let Some(v) = net::get_json(&format!("https://api.steampowered.com/ISteamUserStats/GetPlayerAchievements/v1/?appid={}&steamid={}&key={}",
             net::enc(appid), net::enc(&acc.steam_id), net::enc(&acc.steam_key)), &[]) {
             for a in v["playerstats"]["achievements"].as_array().into_iter().flatten() {
@@ -637,7 +708,38 @@ pub(super) fn steam_set(tdir: &Path, acc: &Accounts, appid: &str, dirs: &[PathBu
 }
 /// The files whose change means a Steam game's trophies changed.
 pub(super) fn steam_stamp_files(acc: &Accounts, appid: &str, dirs: &[PathBuf]) -> Vec<PathBuf> {
-    let mut v = emu_files(appid, dirs);
-    if let Some(f) = steam_user_file(appid, &acc.steam_id) { v.push(f); }
+    let copy = steam_copy(dirs);
+    let mut v = emu_files_in(appid, dirs, copy == SteamCopy::Emu);
+    if copy == SteamCopy::Steam { if let Some(f) = steam_user_file(appid, &acc.steam_id) { v.push(f); } }
     v
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    #[test]
+    fn whether_steam_has_a_games_list() {
+        let tdir = std::env::temp_dir().join(format!("xmb_steamlist_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&tdir);
+        fs::create_dir_all(tdir.join("schemas")).unwrap();
+        // (nothing known, offline: not known -- the source isn't kept, looked for again)
+        assert_eq!(steam_has_list(&tdir, "1", false), None);
+        // (its list kept: it has one)
+        fs::write(tdir.join("schemas").join("steam_2.json"), r#"{"response":{"achievements":[{"internal_name":"A","localized_name":"A"}]}}"#).unwrap();
+        assert_eq!(steam_has_list(&tdir, "2", false), Some(true));
+        // (asked before and it had none: none, for a week)
+        fs::write(tdir.join("schemas").join("steam_3.none"), b"").unwrap();
+        assert_eq!(steam_has_list(&tdir, "3", false), Some(false));
+        // (and its list isn't asked for again meanwhile, online too: Trophy Collection doesn't wait on it)
+        assert!(steam_none(&tdir, "3") && !steam_none(&tdir, "2"));
+        crate::net::trace_begin();
+        assert!(steam_web_schema(&tdir, "3", true).is_empty());
+        assert!(crate::net::trace_take().is_empty(), "Steam not asked within the week");
+        // (Steam's own files: the account given's alone; none given, the newest here)
+        fs::write(tdir.join("UserGameStats_11_5.bin"), b"a").unwrap();
+        assert_eq!(steam_user_file_in(&tdir, "5", ""), Some(tdir.join("UserGameStats_11_5.bin")));
+        assert_eq!(steam_user_file_in(&tdir, "5", "76561197960265739"), Some(tdir.join("UserGameStats_11_5.bin")));
+        assert_eq!(steam_user_file_in(&tdir, "5", "76561197960265740"), None, "another account's: not this one's");
+        let _ = fs::remove_dir_all(&tdir);
+    }
 }

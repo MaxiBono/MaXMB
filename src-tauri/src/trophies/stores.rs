@@ -6,20 +6,88 @@ use super::*;
 pub(super) fn ra_get(acc: &Accounts, api: &str, args: &str) -> Option<Value> {
     net::get_json(&format!("https://retroachievements.org/API/API_{api}.php?u={}&y={}&{args}", net::enc(&acc.ra_user), net::enc(&acc.ra_key)), &[])
 }
-pub(super) static RA_GAMES: Mutex<Option<(String, Instant, Option<Vec<(u64, String)>>)>> = Mutex::new(None);
-/// The RetroAchievements game played on the account with this title.
-pub(super) fn ra_game(acc: &Accounts, title: &str) -> Option<u64> {
-    let mut g = RA_GAMES.lock().unwrap();
-    let stale = g.as_ref().map(|(u, t, _)| u != &acc.ra_user || t.elapsed() > Duration::from_secs(300)).unwrap_or(true);
-    if stale {
-        // (RetroAchievements not answering: nothing for 5 minutes, not asked again for every game)
-        let list = ra_get(acc, "GetUserRecentlyPlayedGames", "c=50").and_then(|v| v.as_array().cloned()).map(|a| a.iter()
-            .filter_map(|x| Some((x["GameID"].as_u64().or_else(|| x["GameID"].as_str()?.parse().ok())?, x["Title"].as_str()?.to_string()))).collect());
-        *g = Some((acc.ra_user.clone(), Instant::now(), list));
+/// RetroAchievements' games: (its ID, its title, its console's ID).
+pub(crate) type RaList = Vec<(u64, String, u32)>;
+pub(super) static RA_GAMES: Mutex<Option<(String, Instant, Option<RaList>)>> = Mutex::new(None);
+/// Each console's games with achievements on RetroAchievements (GetGameList), kept a day.
+static RA_CONSOLE_GAMES: Mutex<Option<std::collections::HashMap<u32, (Instant, RaList)>>> = Mutex::new(None);
+
+/// RetroAchievements' console IDs, by the system's console names (xmb-shared.js CONSOLE_TABLE).
+pub(crate) fn ra_console_id(console: &str) -> Option<u32> {
+    Some(match console {
+        "PS1" => 12, "PS2" => 21, "PSP" | "PSP Remaster" | "PS minis" => 41, "Xbox" => 22, "GameCube" => 16, "Wii" => 19, "Wii U" => 20,
+        "N64" => 2, "SNES" => 3, "NES" => 7, "Game Boy" => 4, "Game Boy Color" => 6, "GBA" => 5, "DS" => 18, "3DS" => 62,
+        "Genesis" => 1, "Saturn" => 39, "Dreamcast" => 40, "Game Gear" => 15, "Neo Geo" => 27, "PC Engine" => 8,
+        _ => return None,
+    })
+}
+/// The console a game is looked for on RetroAchievements by. `sure`: the console the system
+/// recognized it as itself (its emulator's -- DuckStation, PCSX2, PPSSPP -- and its game.json's the
+/// same): only that console's game of its name. `label`: the one it's labelled with otherwise (changed
+/// by hand -- GTA: Vice City Stories (PSP) labelled PS2 --, or an emulator the system doesn't know):
+/// a game of its name played on the account first, whatever its console; else that console's.
+#[derive(Default, Clone, Copy, Debug)]
+pub struct RaHint { pub sure: Option<u32>, pub label: Option<u32> }
+
+fn ra_id(x: &Value, k: &str) -> Option<u64> { x[k].as_u64().or_else(|| x[k].as_str()?.trim().parse().ok()) }
+/// The games played on the account: the 50 played last, and every game it has progress in
+/// (GetUserCompletionProgress, 500 at a time); None: RetroAchievements didn't answer.
+fn ra_user_games(acc: &Accounts) -> Option<RaList> {
+    let mut out: RaList = Vec::new();
+    let mut seen = std::collections::HashSet::new();
+    let mut put = |x: &Value, out: &mut RaList| {
+        if let (Some(id), Some(t)) = (ra_id(x, "GameID"), x["Title"].as_str()) {
+            if seen.insert(id) { out.push((id, t.to_string(), ra_id(x, "ConsoleID").unwrap_or(0) as u32)); }
+        }
+    };
+    let recent = ra_get(acc, "GetUserRecentlyPlayedGames", "c=50")?;
+    for x in recent.as_array().into_iter().flatten() { put(x, &mut out); }
+    // (every game with progress: the ones played before the 50 last too)
+    for page in 0..10u32 {
+        let Some(v) = ra_get(acc, "GetUserCompletionProgress", &format!("c=500&o={}", page * 500)) else { break };
+        let res = v["Results"].as_array().cloned().unwrap_or_default();
+        for x in &res { put(x, &mut out); }
+        let total = ra_id(&v, "Total").unwrap_or(0) as usize;
+        if res.len() < 500 || ((page as usize + 1) * 500) >= total { break; }
     }
-    let Some(list) = g.as_ref().and_then(|(_, _, l)| l.as_ref()) else { lookup_failed(); return None };
-    list.iter().map(|(id, t)| (crate::gameart::likeness(title, t), *id)).filter(|(s, _)| *s >= 0.8)
-        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).map(|(_, id)| id)
+    Some(out)
+}
+/// A console's games with achievements (none played on the account needed: its list is shown with
+/// nothing won yet); None: RetroAchievements didn't answer.
+fn ra_console_games(acc: &Accounts, c: u32) -> Option<RaList> {
+    {
+        let g = RA_CONSOLE_GAMES.lock().unwrap_or_else(|e| e.into_inner());
+        if let Some((t, l)) = g.as_ref().and_then(|m| m.get(&c)) { if t.elapsed() < Duration::from_secs(86_400) { return Some(l.clone()); } }
+    }
+    let v = ra_get(acc, "GetGameList", &format!("i={c}&f=1&h=0"))?;
+    let list: RaList = v.as_array().into_iter().flatten()
+        .filter_map(|x| Some((ra_id(x, "ID")?, x["Title"].as_str()?.to_string(), ra_id(x, "ConsoleID").unwrap_or(c as u64) as u32))).collect();
+    RA_CONSOLE_GAMES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(c, (Instant::now(), list.clone()));
+    Some(list)
+}
+/// The RetroAchievements game of this title (likeness 0.8 or more, the closest): one played on the
+/// account first; on the console it was recognized as (hint.sure) only that console's; one not played
+/// yet found in its console's list (hint.sure, or else hint.label): its list shown with nothing won.
+pub(super) fn ra_game(acc: &Accounts, title: &str, hint: &RaHint) -> Option<u64> {
+    let user = {
+        let mut g = RA_GAMES.lock().unwrap_or_else(|e| e.into_inner());
+        let stale = g.as_ref().map(|(u, t, _)| u != &acc.ra_user || t.elapsed() > Duration::from_secs(300)).unwrap_or(true);
+        // (RetroAchievements not answering: nothing for 5 minutes, not asked again for every game)
+        if stale { *g = Some((acc.ra_user.clone(), Instant::now(), ra_user_games(acc))); }
+        g.as_ref().and_then(|(_, _, l)| l.clone())
+    };
+    let Some(user) = user else { lookup_failed(); return None };
+    ra_pick(title, hint, &user, &|c| { let l = ra_console_games(acc, c); if l.is_none() { lookup_failed(); } l })
+}
+/// ra_game's choice, from the account's games and a console's list (None: not answering).
+pub(crate) fn ra_pick(title: &str, hint: &RaHint, user: &RaList, console: &dyn Fn(u32) -> Option<RaList>) -> Option<u64> {
+    let best = |list: &RaList, c: Option<u32>| list.iter().filter(|(_, _, k)| c.map(|c| *k == c).unwrap_or(true))
+        .map(|(id, t, _)| (crate::gameart::likeness(title, t), *id)).filter(|(s, _)| *s >= 0.8)
+        .max_by(|a, b| a.0.partial_cmp(&b.0).unwrap_or(std::cmp::Ordering::Equal)).map(|(_, id)| id);
+    let from_console = |c: u32| console(c).and_then(|l| best(&l, Some(c)));
+    if let Some(c) = hint.sure { return best(user, Some(c)).or_else(|| from_console(c)); }
+    if let Some(id) = best(user, None) { return Some(id); }
+    hint.label.and_then(from_console)
 }
 pub(super) fn ra_time(s: &str) -> Option<i64> {
     // "2024-01-31 18:05:09" (UTC)
@@ -36,30 +104,75 @@ pub(super) fn days_from_civil(y: i64, m: i64, d: i64) -> i64 {
     era * 146097 + doe - 719468
 }
 pub(super) fn iso_time(s: &str) -> Option<i64> { ra_time(&s.replacen('T', " ", 1)) }
-pub(super) fn ra_set(acc: &Accounts, title: &str) -> Option<Vec<Trophy>> { ra_set_id(acc, ra_game(acc, title)?) }
+pub(super) fn ra_set(acc: &Accounts, title: &str) -> Option<Vec<Trophy>> { ra_set_id(acc, ra_game(acc, title, &RaHint::default())?) }
 pub(super) fn ra_set_id(acc: &Accounts, id: u64) -> Option<Vec<Trophy>> {
     let v = ra_get(acc, "GetGameInfoAndUserProgress", &format!("g={id}"))?;
+    let mut list = ra_achievements(&v, 0);
+    if list.is_empty() { return None; }
+    // (its subsets with progress on the account: add-ons, after the game's own)
+    let title = v["Title"].as_str().unwrap_or("").to_string();
+    let console = ra_id(&v, "ConsoleID").map(|c| c as u32);
+    if let (false, Some(c)) = (title.is_empty(), console) {
+        if let Some(games) = ra_console_games(acc, c) {
+            let subs: Vec<(u64, String)> = games.iter().filter(|(sid, t, k)| *sid != id && *k == c && ra_is_subset(&title, t)).map(|(sid, t, _)| (*sid, t.clone())).collect();
+            RA_SUBSETS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id, subs.iter().map(|(s, _)| *s).collect());
+            for (n, (sid, st)) in subs.iter().enumerate() {
+                let Some(sv) = ra_get(acc, "GetGameInfoAndUserProgress", &format!("g={sid}")) else { continue };
+                let part = ra_achievements(&sv, n + 1);
+                let won = part.iter().filter(|(_, t)| t.earned.is_some()).count();
+                crate::log::line("INFO", "trophies", &format!("RetroAchievements: {title} (game {id}): its subset \"{st}\" (game {sid}), {won} of {} won{}", part.len(),
+                    if won > 0 { ": added to its list, as add-ons" } else { ": not started, left out" }));
+                if won > 0 {
+                    // (a set of its own, that can be turned Off: Game Settings > Trophies)
+                    RA_GROUPS.with(|g| g.borrow_mut().push(SetGroup { id: format!("ra:{sid}"), title: st.clone(), trophies: part.iter().map(|(_, t)| t.id.clone()).collect(), ..Default::default() }));
+                    list.extend(part);
+                }
+            }
+        }
+    }
+    list.sort_by_key(|(o, t)| (*o, t.id.parse::<u64>().unwrap_or(0)));
+    let mut out: Vec<Trophy> = list.into_iter().map(|(_, t)| t).collect();
+    // (its Completed award's picture -- the game's own there, there whether it's started or not --, for the
+    // Platinum the system adds: add_platinum)
+    if let Some(p) = v["ImageIcon"].as_str().filter(|p| p.starts_with("/Images/")) {
+        out.push(Trophy { id: "__platinum".into(), grade: "P".into(), auto_plat: true, src: format!("https://media.retroachievements.org{p}"), ..Default::default() });
+    }
+    Some(out)
+}
+/// Each game's subsets on RetroAchievements, by its ID (ra_set_id): their achievements won pop up
+/// while it runs (start_ra_watch), as the game's own.
+pub(super) static RA_SUBSETS: Mutex<Option<std::collections::HashMap<u64, Vec<u64>>>> = Mutex::new(None);
+pub(super) fn ra_subsets_of(id: u64) -> Vec<u64> {
+    RA_SUBSETS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&id).cloned()).unwrap_or_default()
+}
+/// A subset of a game on RetroAchievements: a separate game there named after it, "Title [Subset - Hard Mode]".
+pub(crate) fn ra_is_subset(base: &str, title: &str) -> bool {
+    let (b, t) = (base.trim().to_lowercase(), title.trim().to_lowercase());
+    !b.is_empty() && t.strip_prefix(&b).map(|r| r.trim_start().starts_with("[subset")).unwrap_or(false)
+}
+/// A RetroAchievements game's achievements (GetGameInfoAndUserProgress), each with its place in the
+/// list: `part` 0 the game's own, 1... its subsets (add-ons, after it).
+pub(super) fn ra_achievements(v: &Value, part: usize) -> Vec<((usize, i64), Trophy)> {
     let players = v["NumDistinctPlayers"].as_f64().or_else(|| v["NumDistinctPlayers"].as_str().and_then(|s| s.parse().ok())).unwrap_or(0.0);
-    let mut list: Vec<(i64, Trophy)> = v["Achievements"].as_object()?.values().filter_map(|a| {
+    v["Achievements"].as_object().into_iter().flat_map(|o| o.values()).filter_map(|a| {
         let n = a["NumAwarded"].as_f64().or_else(|| a["NumAwarded"].as_str().and_then(|s| s.parse().ok()));
         let pct = n.filter(|_| players > 0.0).map(|n| (n / players * 100.0) as f32);
         let earned = a["DateEarnedHardcore"].as_str().or(a["DateEarned"].as_str()).and_then(ra_time);
-        Some((a["DisplayOrder"].as_i64().unwrap_or(0), Trophy {
+        Some(((part, a["DisplayOrder"].as_i64().unwrap_or(0)), Trophy {
             id: a["ID"].as_u64()?.to_string(), name: a["Title"].as_str().unwrap_or("").to_string(), desc: a["Description"].as_str().unwrap_or("").to_string(),
             grade: grade_for(pct).into(), hidden: false, earned, icon: String::new(),
-            src: a["BadgeName"].as_str().map(|b| format!("https://media.retroachievements.org/Badge/{b}.png")).unwrap_or_default(), pct, auto_plat: false, addon: false
+            src: a["BadgeName"].as_str().map(|b| format!("https://media.retroachievements.org/Badge/{b}.png")).unwrap_or_default(), pct, auto_plat: false, addon: part > 0
         }))
-    }).collect();
-    list.sort_by_key(|(o, t)| (*o, t.id.parse::<u64>().unwrap_or(0)));
-    let list: Vec<Trophy> = list.into_iter().map(|(_, t)| t).collect();
-    (!list.is_empty()).then_some(list)
+    }).collect()
 }
 
 // ------------------------------------------------------------------ Epic
 
 pub(super) fn epic_namespace(meta: &Value, dirs: &[PathBuf]) -> Option<String> {
     if let Some(l) = meta["launch"].as_str() {
-        if let Some(r) = l.strip_prefix("com.epicgames.launcher://apps/") { if let Some(ns) = r.split("%3A").next().filter(|s| !s.is_empty()) { return Some(net::dec(ns)); } }
+        // (the link Epic's own shortcuts use: <namespace>%3A<item>%3A<app>; one by the app name alone --
+        // a game whose .egstore holds only Epic's manifest -- doesn't say its namespace)
+        if let Some(r) = l.strip_prefix("com.epicgames.launcher://apps/") { if r.contains("%3A") { if let Some(ns) = r.split("%3A").next().filter(|s| !s.is_empty()) { return Some(net::dec(ns)); } } }
     }
     for d in dirs {
         for e in fs::read_dir(d.join(".egstore")).into_iter().flatten().flatten() {

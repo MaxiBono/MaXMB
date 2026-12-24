@@ -16,6 +16,7 @@ const AUTO = [
   ".osk-title",       // on-screen keyboard title
   ".br-name", ".br-url", // in-app browser: page title + address
   ".br-status",       // in-app browser: the address of the link under the pointer
+  ".bgm-song", ".bgm-sub", // the background music box (bgmbox.js): its song, "Artist / Album"
 ];
 
 function setup(el) {
@@ -55,7 +56,8 @@ function setup(el) {
     const speed = 89 * (window.innerHeight || 1080) / 1080;
     if (inner._mqLap !== run || !inner._mqAnim) {
       if (inner._mqAnim) inner._mqAnim.cancel();
-      const fade = 100, hold = 2000, travel = run / speed * 1000, gone = 470, dur = hold + travel + gone;
+      // (still for 2 s; less where the text shows only a moment: data-mq-hold, the background music box)
+      const fade = 100, hold = +(el.dataset.mqHold || 2000), travel = run / speed * 1000, gone = 470, dur = hold + travel + gone;
       inner._mqAnim = inner.animate([
         { transform: "translateX(0)", opacity: 0, offset: 0 },
         { transform: "translateX(0)", opacity: 1, offset: fade / dur },

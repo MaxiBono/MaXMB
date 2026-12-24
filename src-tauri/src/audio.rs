@@ -14,7 +14,7 @@
 //!     one is available (bundled next to the app under `resources/ffmpeg/`, or
 //!     on the system PATH). ffmpeg is the canonical decoder for those codecs.
 //!
-//! Results are cached in content/data/temp keyed by source path + size + mtime,
+//! Results are cached in content/Data/temp keyed by source path + size + mtime,
 //! so repeat plays of the same track don't re-decode.
 
 use std::fs;
@@ -22,9 +22,60 @@ use std::io::{Read, Write};
 use std::path::{Path, PathBuf};
 use std::process::Command;
 
+/// (Decoded off the window's thread: a song decoded for the background music, or by the Music
+/// Player, never holds the menus up meanwhile. One song decoded once at a time: the background
+/// music and the Music Player asking for the same one, the second waits for the first's WAV.)
+/// `limit_ms`: the most it may take (the background music's: 2 s): not done by then, its decoding
+/// is stopped and what it had made deleted -- the song is then decoded only when asked for (Preload
+/// All Songs, the Music Player).
 #[tauri::command]
-pub fn decode_audio(app: tauri::AppHandle, path: String) -> Result<String, String> {
-    let src = PathBuf::from(&path);
+pub async fn decode_audio(app: tauri::AppHandle, path: String, limit_ms: Option<u64>) -> Result<String, String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        let deadline = limit_ms.map(|ms| std::time::Instant::now() + std::time::Duration::from_millis(ms));
+        static BUSY: std::sync::Mutex<Option<std::collections::HashSet<String>>> = std::sync::Mutex::new(None);
+        loop {
+            let mine = BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(path.clone());
+            if mine { break; }
+            if deadline.map(|d| std::time::Instant::now() >= d).unwrap_or(false) { return Err(TOO_LONG.to_string()); }
+            std::thread::sleep(std::time::Duration::from_millis(100));
+        }
+        DEADLINE.with(|d| d.set(deadline));
+        let r = decode_audio_now(&app, &path);
+        DEADLINE.with(|d| d.set(None));
+        BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(&path);
+        if r.as_ref().err().map(|e| e == TOO_LONG).unwrap_or(false) {
+            crate::log::line("INFO", "audio", &format!("decoding \"{}\" stopped: not done within {} ms (what it had made deleted)",
+                Path::new(&path).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), limit_ms.unwrap_or(0)));
+        }
+        r
+    }).await.map_err(|e| e.to_string())?
+}
+const TOO_LONG: &str = "not decoded within the time it was given";
+thread_local! {
+    /// When the decoding going on on this thread must be done by (decode_audio's limit_ms).
+    static DEADLINE: std::cell::Cell<Option<std::time::Instant>> = const { std::cell::Cell::new(None) };
+}
+fn past_deadline() -> bool { DEADLINE.with(|d| d.get()).map(|d| std::time::Instant::now() >= d).unwrap_or(false) }
+
+/// The songs' WAVs already decoded (kept in the system's directory, or still in Temp from
+/// before), without decoding anything: each song's, or "" (none yet). For the background music
+/// and the Music Player after a restart: those songs play from their WAVs at once.
+#[tauri::command]
+pub async fn decoded_known(app: tauri::AppHandle, paths: Vec<String>) -> Vec<String> {
+    tauri::async_runtime::spawn_blocking(move || {
+        paths.iter().map(|p| {
+            let src = PathBuf::from(p);
+            if !src.is_file() { return String::new(); }
+            let fname = cache_name(&src);
+            [crate::paths::preloaded_songs_dir(&app).join(&fname), crate::paths::temp_dir(&app).join(&fname)]
+                .into_iter().find(|f| f.is_file()).map(|f| f.to_string_lossy().to_string()).unwrap_or_default()
+        }).collect()
+    }).await.unwrap_or_default()
+}
+
+fn decode_audio_now(app: &tauri::AppHandle, path: &str) -> Result<String, String> {
+    let app = app.clone();
+    let src = PathBuf::from(path);
     if !src.is_file() {
         return Err(format!("file not found: {}", path));
     }
@@ -49,10 +100,10 @@ pub fn decode_audio(app: tauri::AppHandle, path: String) -> Result<String, Strin
         .unwrap_or("")
         .to_ascii_lowercase();
 
-    let res = match ext.as_str() {
-        "dsf" => decode_dsf(&src, &out),
-        _ => decode_with_ffmpeg(&app, &src, &out),
-    };
+    let res = via_part(&out, |part| match ext.as_str() {
+        "dsf" => decode_dsf(&src, part),
+        _ => decode_with_ffmpeg(&app, &src, part),
+    });
 
     match res {
         Ok(()) => {
@@ -64,6 +115,18 @@ pub fn decode_audio(app: tauri::AppHandle, path: String) -> Result<String, Strin
             Err(e)
         }
     }
+}
+
+/// A file made beside its place first ("<name>.part.wav") and put in place only once it's whole:
+/// the system closed (or stopped) in the middle of decoding a song left a cut WAV where the
+/// whole one goes, which was then played as it was -- the song ending early -- every time after.
+/// A ".part." left behind is deleted by the cache's sweep (cachesweep.rs).
+fn via_part(out: &Path, make: impl FnOnce(&Path) -> Result<(), String>) -> Result<(), String> {
+    let part = out.with_extension("part.wav");
+    let _ = fs::remove_file(&part);
+    let r = make(&part).and_then(|_| fs::rename(&part, out).map_err(|e| e.to_string()));
+    if r.is_err() { let _ = fs::remove_file(&part); }
+    r
 }
 
 /// The decoded songs noted (cachesweep.rs), in each of their two folders.
@@ -117,6 +180,7 @@ pub fn cleanup_temp_files(app: &tauri::AppHandle) {
     files.push(crate::paths::wave_cache_temp_file(app));
     dir_files(&crate::paths::temp_dir(app).join("video"), &mut files);
     dir_files(&crate::paths::thumbs_dirs(app).temp, &mut files);
+    dir_files(&crate::paths::smooth_dirs(app).temp, &mut files);
     for f in files { let _ = fs::remove_file(f); }
 }
 
@@ -146,7 +210,8 @@ fn dir_files(dir: &Path, out: &mut Vec<PathBuf>) {
 ///   "thumbs"  — small copies of photos and covers
 ///   "wave"    — the Original wave's prepared start (Wave Cache)
 ///   "visualizers" — nothing on disk (the visualizers' data is only in memory)
-///   "all"     — every category above, and the Steam friends' pictures and descriptions
+///   "all"     — every category above, the Steam friends' pictures and descriptions, and the
+///               media pictures' smoothed copies (smooth.rs)
 /// The files are listed first, then deleted one by one, reporting progress.
 pub fn clear_cache(app: &tauri::AppHandle, category: &str, progress: &dyn Fn(usize, usize)) -> Result<(), String> {
     let mut files: Vec<PathBuf> = Vec::new();
@@ -157,6 +222,7 @@ pub fn clear_cache(app: &tauri::AppHandle, category: &str, progress: &dyn Fn(usi
     if all || category == "videos" { dir_files(&crate::paths::temp_dir(app).join("video"), &mut files); dir_files(&crate::paths::video_cache_app_dir(app), &mut files); }
     if all || category == "icons" { files.push(crate::paths::icon_shades_temp_file(app)); files.push(crate::paths::icon_shades_app_file(app)); }
     if all || category == "thumbs" { let d = crate::paths::thumbs_dirs(app); dir_files(&d.temp, &mut files); dir_files(&d.app, &mut files); }
+    if all { let d = crate::paths::smooth_dirs(app); dir_files(&d.temp, &mut files); dir_files(&d.app, &mut files); }
     if all || category == "wave" { files.push(crate::paths::wave_cache_temp_file(app)); files.push(crate::paths::wave_cache_app_file(app)); }
     // (Trophy Collection's: the saved lists, pictures and what the stores told; never the trophies won)
     if all || category == "trophies" { files.extend(crate::trophies::cache_files(app)); crate::trophies::forget_memory(); }
@@ -224,6 +290,7 @@ fn decode_dsf(src: &Path, out: &Path) -> Result<(), String> {
     fs::File::open(src)
         .and_then(|mut f| f.read_to_end(&mut buf))
         .map_err(|e| format!("read dsf: {e}"))?;
+    if past_deadline() { return Err(TOO_LONG.to_string()); }
     if buf.len() < 28 || &buf[0..4] != b"DSD " {
         return Err("not a DSF file".into());
     }
@@ -325,6 +392,7 @@ fn decode_dsf(src: &Path, out: &Path) -> Result<(), String> {
     for c in 0..channel_num {
         let ch = &chans[c];
         for n in 0..out_frames {
+            if n % 8192 == 0 && past_deadline() { return Err(TOO_LONG.to_string()); }
             let base = n * advance_bytes;
             let mut acc = 0.0f64;
             for bp in 0..fir_bytes {
@@ -364,8 +432,20 @@ pub(crate) fn ffmpeg_decode(ff: &Path, src: &Path, out: &Path) -> Result<(), Str
         .arg(src)
         .args(["-ac", "2", "-ar", "44100", "-c:a", "pcm_s16le", "-f", "wav"])
         .arg(out)
-        .status()
+        .spawn()
         .map_err(|e| format!("failed to run ffmpeg: {e}"))?;
+    // (a decoding with a limit -- decode_audio's limit_ms --: stopped once it's past it)
+    let mut child = status;
+    let status = loop {
+        match child.try_wait() {
+            Ok(Some(st)) => break st,
+            Ok(None) => {
+                if past_deadline() { let _ = child.kill(); let _ = child.wait(); return Err(TOO_LONG.to_string()); }
+                std::thread::sleep(std::time::Duration::from_millis(30));
+            }
+            Err(e) => return Err(format!("ffmpeg: {e}")),
+        }
+    };
     if !status.success() || !out.is_file() {
         return Err("ffmpeg could not decode this file".into());
     }
@@ -440,4 +520,57 @@ pub fn music_delete(app: tauri::AppHandle, path: String) -> Result<(), String> {
     let _ = fs::remove_file(crate::paths::temp_dir(&app).join(&fname));
     let _ = fs::remove_file(crate::paths::preloaded_songs_dir(&app).join(&fname));
     Ok(())
+}
+
+#[cfg(test)]
+mod part_tests {
+    use super::*;
+    // a song decoded with the system closing in the middle: only a ".part.wav" stays, never a cut
+    // song where the whole one goes; finished: only the whole one
+    #[test]
+    fn a_decode_stopped_in_the_middle_leaves_no_cut_song() {
+        let d = std::env::temp_dir().join(format!("maxmb_part_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
+        let out = d.join("abc.wav");
+        // stopped in the middle: what was written so far, then nothing more (the program closed)
+        let r = std::panic::catch_unwind(|| via_part(&out, |part| { fs::write(part, b"RIFF....cut").unwrap(); panic!("closed"); }));
+        assert!(r.is_err());
+        assert!(!out.exists(), "no cut song where the whole one goes");
+        assert!(d.join("abc.part.wav").exists(), "the part stays, for the cache's sweep");
+        // failed (ffmpeg couldn't): nothing at all
+        assert!(via_part(&out, |part| { fs::write(part, b"x").unwrap(); Err("no".into()) }).is_err());
+        assert!(!out.exists() && !d.join("abc.part.wav").exists());
+        // whole: in its place, no part left
+        via_part(&out, |part| fs::write(part, b"RIFF whole").map_err(|e| e.to_string())).unwrap();
+        assert_eq!(fs::read(&out).unwrap(), b"RIFF whole");
+        assert!(!d.join("abc.part.wav").exists());
+        // and the cache's sweep deletes a part left behind
+        fs::write(d.join("old.part.wav"), b"x").unwrap();
+        crate::cachesweep::sweep(&d, "decoded.tsv", &|_| Vec::new());
+        assert!(!d.join("old.part.wav").exists(), "the sweep deletes it");
+        let _ = fs::remove_dir_all(&d);
+    }
+    // a decoding given a limit (the background music's 2 s): past it, stopped, and nothing it made
+    // left -- neither the song's WAV nor its part
+    #[test]
+    fn decoding_past_its_limit_is_stopped_and_deleted() {
+        let ff = PathBuf::from("ffmpeg");
+        if crate::media::no_window(&mut Command::new(&ff)).arg("-version").output().is_err() { eprintln!("(no ffmpeg: skipped)"); return; }
+        let d = std::env::temp_dir().join(format!("xmb_limit_{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let src = d.join("long.wma");
+        let ok = crate::media::no_window(&mut Command::new(&ff)).args(["-y", "-loglevel", "error", "-f", "lavfi", "-i", "sine=frequency=440:duration=600", "-c:a", "wmav2"]).arg(&src).status().map(|s| s.success()).unwrap_or(false);
+        assert!(ok, "a long WMA made");
+        let out = d.join("long.wav");
+        DEADLINE.with(|x| x.set(Some(std::time::Instant::now() + std::time::Duration::from_millis(150))));
+        let t0 = std::time::Instant::now();
+        let r = via_part(&out, |part| ffmpeg_decode(&ff, &src, part));
+        DEADLINE.with(|x| x.set(None));
+        assert_eq!(r.err().as_deref(), Some(TOO_LONG));
+        assert!(t0.elapsed() < std::time::Duration::from_secs(2), "stopped at its limit, not finished");
+        assert!(!out.exists() && !out.with_extension("part.wav").exists(), "nothing it made left");
+        // with no limit: decoded whole
+        assert!(via_part(&out, |part| ffmpeg_decode(&ff, &src, part)).is_ok() && out.is_file());
+        let _ = fs::remove_dir_all(&d);
+    }
 }

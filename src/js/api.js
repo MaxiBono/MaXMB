@@ -14,6 +14,14 @@ const _logQ = [];
 let _logT = 0, _logging = false;
 const _str = (v) => { if (v instanceof Error) return v.stack || `${v.name}: ${v.message}`; if (typeof v === "string") return v;
   try { return JSON.stringify(v); } catch (e) { return String(v); } };
+// What the system did last (closing the Music Player, the background music going on again...), for
+// MaXMB.log when the page is slow to answer just after (main.js, the slowness lines)
+const _steps = [];
+export function stepMark(name) { _steps.push({ name, t: performance.now() }); if (_steps.length > 12) _steps.shift(); }
+export function recentSteps(within = 10000) {
+  const now = performance.now();
+  return _steps.filter((s) => now - s.t <= within).map((s) => `${s.name} ${Math.round(now - s.t)} ms before`).join(", ");
+}
 export function logLine(level, ...parts) {
   if (!IN_TAURI) return;
   _logQ.push([level, parts.map(_str).join(" ")]);
@@ -22,7 +30,8 @@ export function logLine(level, ...parts) {
 }
 async function _logFlush() {
   _logT = 0; _logging = true;
-  try { while (_logQ.length) { const [level, msg] = _logQ.shift(); await invoke("log_write", { level, msg }).catch(() => {}); } }
+  // (the lines written meanwhile, in one request)
+  try { while (_logQ.length) { const lines = _logQ.splice(0, _logQ.length); await invoke("log_lines", { lines }).catch(() => {}); } }
   finally { _logging = false; }
 }
 if (IN_TAURI) {
@@ -73,13 +82,29 @@ export function thumbUrl(path, still = false) {
   const q = [v ? `v=${v}` : "", still ? "still=1" : ""].filter(Boolean).join("&");
   return q ? `${u}?${q}` : u;
 }
+/** Where a media picture's smoothed copy is saved (smooth://, see src-tauri/src/smooth.rs): GET
+ * reads it (404: none at that level), POST with its PNG saves it in the place of the one before.
+ * `src`: the picture's address as shown; w x h: the copy's size; lv: the level x 100; scr: the
+ * screen it's made for ("1920x1080@100": the page's size and pixel ratio x 100). (In the
+ * plain-browser preview: nowhere.) */
+export function smoothCopyUrl(src, w, h, lv, scr) {
+  if (!IN_TAURI || !src) return null;
+  return `${convertFileSrc("", "smooth")}?src=${encodeURIComponent(src)}&w=${w}&h=${h}&lv=${lv}&scr=${encodeURIComponent(scr || "")}`;
+}
+/** The page's screen (scr, as smoothCopyUrl's) has settled: the copies made for another screen size go. */
+export function smoothKeepUrl(scr) {
+  if (!IN_TAURI || !scr) return null;
+  return `${convertFileSrc("", "smooth")}?keep=${encodeURIComponent(scr)}`;
+}
 /** A still for a grid square: a video's Change Icon picture or its own frame
  * (at 0.5 s), a GIF's first frame, a picture's small copy. */
 export const stillUrl = (path, cover) => (cover ? thumbUrl(cover) : thumbUrl(path, /\.gif$/i.test(String(path || "")) || isVideoFile(path)));
 const isVideoFile = (p) => /\.(mp4|m4v|webm|mkv|avi|mov|wmv|asf|flv|mpg|mpeg|m2ts|mts|ts|vob|3gp|ogv|divx|3g2|f4v|rm|rmvb|mxf|ogm|dv|mod|tod|m2v|m1v|mpe|mpv|m2t|trp|tp|evo|vro|qt|amv|nsv|xvid|h264|264|hevc|265|y4m|bik|nut)$/i.test(String(p || ""));
+// (from media://, read on a thread of the system's own: asset:// read files on the window's thread, a
+// read that waited -- a drive waking up at a song's change -- holding the whole window; lib.rs)
 export function assetUrl(path) {
   if (!path) return null;
-  const u = convertFileSrc(path), v = _assetVer.get(path);
+  const u = convertFileSrc(path, "media"), v = _assetVer.get(path);
   return v ? `${u}${u.includes("?") ? "&" : "?"}v=${v}` : u;
 }
 
@@ -140,7 +165,7 @@ export async function call(cmd, args = {}) {
     case "browser_cmd": case "browser_type": if (mock.browser) mock.browser.cmds.push({ cmd, ...args }); return null;
     case "browser_input": case "browser_visible": return null;
     case "content_writable": return { ok: true, dir: "(preview)" };
-    case "app_info": return { name: "MaXMB", version: "2.0.0", contentRoot: "(preview)" };
+    case "app_info": return { name: "MaXMB", version: "2.1.0", contentRoot: "(preview)" };
     case "scan_library": return structuredClone(MOCK_GAMES);
     case "game_sources_sync": return 0;
     case "game_art_steam": case "game_art_db": return 0;
@@ -215,6 +240,8 @@ export async function call(cmd, args = {}) {
     case "themes_icon": return structuredClone(window.__mockThemes?.icon || []);
     case "themes_custom": return structuredClone(window.__mockThemes?.custom || []);
     case "themes_sound": return structuredClone(window.__mockThemes?.sound || []);
+    case "themes_cursor": return structuredClone(window.__mockThemes?.cursor || []);
+    case "themes_overlay": return structuredClone(window.__mockThemes?.overlay || []);
     case "custom_theme_create": (window.__mockCreated ||= []).push(structuredClone(args)); return "Themes/" + args.name + ".zip";
     case "theme_extract": return "Themes Extracted/" + args.name;
     // video player (preview): no ffmpeg, so a fixed description

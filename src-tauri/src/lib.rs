@@ -24,6 +24,7 @@ mod paths;
 mod photo;
 mod ps3;
 mod iso;
+mod emu;
 mod psn;
 mod quitkey;
 mod sections;
@@ -31,6 +32,8 @@ mod settings;
 mod secret;
 mod themes;
 mod thumbs;
+mod smooth;
+mod display;
 mod p3t;
 mod users;
 mod net;
@@ -47,6 +50,8 @@ mod system_tests;
 mod campaign_tests;
 #[cfg(test)]
 mod resilience_tests;
+#[cfg(test)]
+pub(crate) mod test_alloc;
 
 use models::{
     Game, LaunchResult, MediaItem, PsnAccount, PsnFile, Settings, User, UsersFile,
@@ -87,23 +92,66 @@ fn app_sources(s: &models::Settings) -> Vec<String> {
         .unwrap_or_default()
 }
 
+/// The games: read at the start (`mode` none or "start": everything), then with `mode` "changes"
+/// (a game changed from the menus) only the folders whose contents changed since
+/// (gamesrc::dir_sig): the source folders, the game folders found in them, the Games folder's
+/// games. `mode` "folders" (the Game column's Square, Sort By, Group Content): only the Games
+/// folder's games -- a game folder gone, one put in by hand --, no Game Recognition (the source
+/// folders looked through again took a second or two each time, a PPSSPP's memory stick
+/// changing with every game played; new games there are found at the start and by Game
+/// Recognition's own options).
+/// A game Game Recognition just put in, in the log: its name, the store or emulator it was
+/// recognized as coming from, its ID there, and the place it was found.
+fn log_recognized(d: &std::path::Path) {
+    let m: serde_json::Value = std::fs::read_to_string(d.join("game.json")).ok().and_then(|t| serde_json::from_str(t.trim_start_matches('\u{feff}')).ok()).unwrap_or_default();
+    let s = |k: &str| m[k].as_str().filter(|v| !v.is_empty()).map(str::to_string);
+    let mut parts: Vec<String> = Vec::new();
+    if let Some(v) = s("store") { parts.push(format!("store {v}")); }
+    if let Some(v) = s("steamAppId") { parts.push(format!("Steam app {v}")); }
+    if let Some(v) = s("console") { parts.push(format!("console {v}")); }
+    if let Some(v) = s("titleId") { parts.push(format!("title ID {v}")); }
+    if let Some(v) = s("emuGame") { parts.push(format!("played in an emulator ({v})")); }
+    if let Some(v) = s("sourceExe").or_else(|| s("sourceDir")).or_else(|| s("ps3Key")) { parts.push(format!("found at {v}")); }
+    let title = s("title").unwrap_or_else(|| d.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
+    log::line("INFO", "games", &format!("recognized: {title} -- {}", if parts.is_empty() { "a game added by its shortcut".to_string() } else { parts.join(", ") }));
+}
 #[tauri::command(async)]
-fn scan_library(app: AppHandle) -> Vec<Game> {
+fn scan_library(app: AppHandle, mode: Option<String>) -> Vec<Game> {
     let s = current_settings(&app);
-    // games in the source folders: new ones get their folder first, so a game
-    // added while the app runs shows when the Game column is next opened
-    if !s.game_sources.is_empty() && sync_due("games") {
+    let t0 = std::time::Instant::now();
+    let folders_only = mode.as_deref() == Some("folders");
+    let changes = mode.as_deref() == Some("changes") || folders_only;
+    // games in the source folders: new ones get their folder first
+    if !s.game_sources.is_empty() && !folders_only && (changes || sync_due("games")) {
         // (only found: their art comes from Steam Game Art Scraping and Game Art Database Scraping)
-        gamesrc::sync_modes(&s.game_sources, &app_sources(&s), &paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref(), &|_, _| {});
-    }
-    // PS3 games put into the Games folder by hand: their media and RPCS3
-    if sync_due("ps3") {
-        gamesrc::fill_ps3_folders(&paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref());
+        let new = gamesrc::sync_modes_ex(&s.game_sources, &app_sources(&s), &paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref(), &|_, _| {}, changes);
+        log::line("INFO", "games", &format!("Game Recognition{}: {} source folder{}, {} new game{}, {} ms", if changes { " (folders that changed)" } else { "" },
+            s.game_sources.len(), if s.game_sources.len() == 1 { "" } else { "s" }, new.len(), if new.len() == 1 { "" } else { "s" }, t0.elapsed().as_millis()));
+        // (each new game: what it was recognized as, and from where)
+        for d in &new { log_recognized(d); }
     }
     // shortcuts put loose into the Games folder get their own folder
     library::wrap_loose_shortcuts(&paths::games_dir(&app));
-    library::scan(&s.library_paths, Some(&paths::shortcut_icons_dir(&app)))
+    // PS3 games put into the Games folder by hand: their media and RPCS3; PS1, PS2 and PSP
+    // games' emulator shortcuts put there: their console, name and media (when looking for
+    // changes: only when the Games folder's own list changed -- a folder put in it --)
+    let gsig = gamesrc::dir_sig(&paths::games_dir(&app));
+    let games_changed = { let mut g = GAMES_SIG.lock().unwrap_or_else(|e| e.into_inner()); let c = *g != Some(gsig); *g = Some(gsig); c };
+    if (!changes && sync_due("ps3")) || (changes && games_changed) {
+        let t = std::time::Instant::now();
+        gamesrc::fill_ps3_folders(&paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref());
+        gamesrc::fill_emu_folders(&paths::games_dir(&app), audio::ffmpeg_path(&app).as_deref());
+        log::line("INFO", "games", &format!("games put in the Games folder by hand checked, {} ms", t.elapsed().as_millis()));
+    }
+    let t = std::time::Instant::now();
+    let games = library::scan_ex(&s.library_paths, Some(&paths::shortcut_icons_dir(&app)), changes);
+    log::line("INFO", "games", &format!("game library read{}: {} game{}, {} ms ({} ms in all)",
+        if folders_only { " (the Games folder's games only: no Game Recognition)" } else if changes { " (folders that changed)" } else { "" },
+        games.len(), if games.len() == 1 { "" } else { "s" }, t.elapsed().as_millis(), t0.elapsed().as_millis()));
+    games
 }
+/// The Games folder's own list when the library was last read (scan_library).
+static GAMES_SIG: std::sync::Mutex<Option<u64>> = std::sync::Mutex::new(None);
 
 /// Game Settings: change keys of one game's game.json. Setting isDisc on
 /// turns it off for every other game (only one disc at a time).
@@ -123,13 +171,59 @@ fn game_meta_save(app: AppHandle, folder: String, patch: serde_json::Map<String,
     library::patch_meta(&dir, &kv).map_err(|e| e.to_string())
 }
 
-/// The game menu's Delete: removes a game's folder (only inside the Games folder).
+/// The game menu's Delete: removes a game's folder (only inside the Games folder). Its other
+/// copies (the same title) are named again as they're numbered now -- the next one takes "Name",
+/// the others move up -- and everything that names their folders follows (folder_moved).
+/// Returns those folders' (old, new) paths, for the page to follow them too.
 #[tauri::command(async)]
-fn game_delete(app: AppHandle, folder: String) -> Result<(), String> {
-    let p = std::path::PathBuf::from(&folder).canonicalize().map_err(|e| e.to_string())?;
+fn game_delete(app: AppHandle, folder: String) -> Result<Vec<(String, String)>, String> {
+    let t0 = std::time::Instant::now();
+    let p = std::path::PathBuf::from(&folder).canonicalize().map_err(|e| {
+        log::line("WARN", "games", &format!("game_delete: {folder}: not found ({e})"));
+        "This game's folder isn't there anymore".to_string()
+    })?;
     let root = paths::games_dir(&app).canonicalize().map_err(|e| e.to_string())?;
-    if !p.starts_with(&root) || p == root || !p.is_dir() { return Err("only games in the Games folder can be deleted".into()); }
-    std::fs::remove_dir_all(&p).map_err(|e| e.to_string())
+    // (a game read from another Games folder -- Settings' library folders, e.g. another MaXMB's --:
+    // the app only changes its own folder)
+    if !p.starts_with(&root) || p == root || !p.is_dir() {
+        log::line("WARN", "games", &format!("game_delete: {folder}: not in this system's Games folder ({}): left alone", root.display()));
+        return Err("Only games in this system's Games folder can be deleted".into());
+    }
+    let title = gamesrc::game_title(&p);
+    if let Err(e) = std::fs::remove_dir_all(&p) {
+        let left = p.is_dir();
+        log::line("WARN", "games", &format!("game_delete: \"{title}\" ({folder}): {e}{}", if left { " (its folder is still there: a file in it in use?)" } else { "" }));
+        if left { return Err("The game couldn't be deleted (a file in it may be in use)".into()); }
+    }
+    log::line("INFO", "games", &format!("game deleted: \"{title}\" ({folder}), {} ms", t0.elapsed().as_millis()));
+    let games = paths::games_dir(&app);
+    let mut out = Vec::new();
+    for (from, to) in gamesrc::renumber_copies(&games, &title) {
+        // (as the page knows the folders: next to the deleted one, written as it was)
+        let at = folder.trim_end_matches(['\\', '/']).rfind(['\\', '/']).map(|i| i + 1).unwrap_or(0);
+        let name = |p: &std::path::Path| p.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+        let (old, new) = (format!("{}{}", &folder[..at], name(&from)), format!("{}{}", &folder[..at], name(&to)));
+        folder_moved(&app, &old, &new);
+        log::line("INFO", "games", &format!("a copy deleted: \"{}\" -> \"{}\"", from.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(),
+            to.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
+        out.push((old, new));
+    }
+    Ok(out)
+}
+/// A game's folder renamed: everything that names it follows (the recognized games' list, Steam's
+/// pictures' and the renamed games' lists, the trophies' kept source and list).
+fn folder_moved(app: &AppHandle, folder: &str, new: &str) {
+    let key = |p: &std::path::Path| p.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase();
+    let dir = std::path::Path::new(folder);
+    gamesrc::folder_renamed(&paths::game_sources_file(app), folder, new);
+    for f in [steam_art_done_file(app), paths::data_dir(app).join("renamed_pending.json")] {
+        let Ok(t) = std::fs::read_to_string(&f) else { continue };
+        let Ok(mut l) = serde_json::from_str::<Vec<String>>(&t) else { continue };
+        let mut changed = false;
+        for x in l.iter_mut() { if key(std::path::Path::new(x.as_str())) == key(dir) { *x = new.to_string(); changed = true; } }
+        if changed { let _ = std::fs::write(&f, serde_json::to_string(&l).unwrap_or_default()); }
+    }
+    trophies::folder_renamed(app, folder, new);
 }
 
 /// Find games in the source folders now; returns how many were added. (Only found: their art
@@ -137,7 +231,14 @@ fn game_delete(app: AppHandle, folder: String) -> Result<(), String> {
 #[tauri::command(async)]
 fn game_sources_sync(app: AppHandle) -> usize {
     let s = current_settings(&app);
-    gamesrc::sync_modes(&s.game_sources, &app_sources(&s), &paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref(), &progress_fn(&app, "games")).len()
+    // (only what's new, changed, deleted or broken since it last looked -- also before a restart: its
+    // folders' contents kept, gamesrc/sync.rs Seen --; a new source folder is looked through whole)
+    let t0 = std::time::Instant::now();
+    let new = gamesrc::sync_modes_ex(&s.game_sources, &app_sources(&s), &paths::games_dir(&app), &paths::game_sources_file(&app), audio::ffmpeg_path(&app).as_deref(), &progress_fn(&app, "games"), true);
+    log::line("INFO", "games", &format!("Game Recognition (Settings; folders new, changed or with a broken game): {} source folder{}, {} new game{}, {} ms",
+        s.game_sources.len(), if s.game_sources.len() == 1 { "" } else { "s" }, new.len(), if new.len() == 1 { "" } else { "s" }, t0.elapsed().as_millis()));
+    for d in &new { log_recognized(d); }
+    new.len()
 }
 
 /// The shape (width / height) of the app's picture: Display Settings >
@@ -234,7 +335,7 @@ fn game_art_db(app: AppHandle) -> Result<usize, String> {
             .and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
             .and_then(|v| v["title"].as_str().map(str::to_string))
             .unwrap_or_else(|| dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default());
-        let r = gameart::scrape(dir, &term, &s, ff.as_deref(), false, screen_ratio(&app));
+        let r = gameart::scrape_named(dir, &term, &s, ff.as_deref(), false, screen_ratio(&app), false);
         if r.message == "No internet connection." { break; }
         if r.message.is_empty() { got += 1; changed.push(dir.display().to_string()); }
         // (asked: something found, or nothing -- the internet still there, so it was asked)
@@ -261,7 +362,8 @@ fn game_media_set(folder: String, kind: String, path: Option<String>) -> Result<
 fn game_scrape(app: AppHandle, folder: String, title: String) -> gameart::ScrapeResult {
     let s = current_settings(&app).scrape;
     let ff = audio::ffmpeg_path(&app);
-    gameart::scrape(std::path::Path::new(&folder), &title, &s, ff.as_deref(), true, screen_ratio(&app))
+    // (by the title its trophy list was changed to first, then its own)
+    gameart::scrape_named(std::path::Path::new(&folder), &title, &s, ff.as_deref(), true, screen_ratio(&app), false)
 }
 
 /// A game renamed by hand (Game Settings > Title): looked up again under its new name, its
@@ -269,21 +371,34 @@ fn game_scrape(app: AppHandle, folder: String, title: String) -> gameart::Scrape
 /// alone (one with IDs of its own, a Steam emulator's or Steam's files, a store's files or a
 /// PS3 game's data is found by those, whatever it's called). What's found replaces what the
 /// lookups had given it; with nothing found, or the same, it keeps what it has. Without
-/// the internet it waits (content\data\renamed_pending.json) for a start with it.
+/// the internet it waits (content\Data\renamed_pending.json) for a start with it.
 /// "id": known by more than its name, nothing to do; "pending": waiting for the internet;
 /// "art": new art was put in; "done": looked up, its art as it was.
 #[tauri::command(async)]
 fn game_renamed(app: AppHandle, user: String, folder: String, title: String, launch: String) -> String {
     let g = trophies::GameRef { folder: folder.clone(), title: title.clone(), launch, stamp: String::new() };
     let file = paths::data_dir(&app).join("renamed_pending.json");
-    if trophies::known_without_name(&app, &user, &g) { renamed_pending_set(&file, &folder, false); return "id".into(); }
-    if !net::online() { renamed_pending_set(&file, &folder, true); return "pending".into(); }
+    let name = format!("\"{}\"", title.chars().take(80).collect::<String>());
+    if trophies::known_without_name(&app, &user, &g) { renamed_pending_set(&file, &folder, false); log::line("INFO", "games", &format!("{name} renamed: known by its own IDs or files, its trophy list and pictures stay as they are")); return "id".into(); }
+    // (a game whose list was found by its name: its list kept, looked up by "trophyTitle" -- the name
+    // it had, or the title chosen in Game Settings > Change Trophy List --: Title never changes it)
+    let kept = std::fs::read_to_string(library::meta_path(std::path::Path::new(&folder))).ok().and_then(|t| serde_json::from_str::<serde_json::Value>(&t).ok())
+        .and_then(|m| m["trophyTitle"].as_str().map(str::to_string)).filter(|t| !t.trim().is_empty());
+    if !net::online() {
+        renamed_pending_set(&file, &folder, true);
+        log::line("INFO", "games", &format!("{name} renamed without an internet connection: {} its pictures looked up by the new name once there's one (checked every minute)",
+            if kept.is_some() { "its trophy list kept as it was;" } else { "its trophy list stays as it is until then, then it and" }));
+        return "pending".into();
+    }
     renamed_pending_set(&file, &folder, false);
-    trophies::renamed(&folder);
+    match &kept {
+        Some(k) => log::line("INFO", "games", &format!("{name} renamed: its trophy list kept (looked up by its name before, \"{}\"); its pictures looked up by the new name", k.chars().take(80).collect::<String>())),
+        None => { trophies::renamed(&folder); log::line("INFO", "games", &format!("{name} renamed: its trophy list and pictures looked up by the new name")); }
+    }
     let s = current_settings(&app).scrape;
     let dir = std::path::Path::new(&folder);
     if !s.any_key() || !dir.is_dir() { return "done".into(); }
-    let r = gameart::scrape_renamed(dir, &title, &s, audio::ffmpeg_path(&app).as_deref(), screen_ratio(&app));
+    let r = gameart::scrape_named(dir, &title, &s, audio::ffmpeg_path(&app).as_deref(), false, screen_ratio(&app), true);
     if r.icon || r.background || r.preview { "art".into() } else { "done".into() }
 }
 /// Game Settings > Title changed: the game's own folder in content\Games takes the name typed
@@ -296,7 +411,6 @@ fn game_folder_rename(app: AppHandle, folder: String, title: String) -> Result<S
     let dir = std::path::PathBuf::from(&folder);
     if !dir.is_dir() { return Err("game folder not found".into()); }
     let cur = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
-    let key = |p: &std::path::Path| p.display().to_string().replace('/', "\\").trim_end_matches('\\').to_lowercase();
     let target = match gamesrc::rename_game_folder(&dir, &title) {
         Ok(Some(t)) => t,
         Ok(None) => return Ok(folder),
@@ -306,17 +420,52 @@ fn game_folder_rename(app: AppHandle, folder: String, title: String) -> Result<S
         }
     };
     let new = target.display().to_string();
-    gamesrc::folder_renamed(&paths::game_sources_file(&app), &folder, &new);
-    for f in [steam_art_done_file(&app), paths::data_dir(&app).join("renamed_pending.json")] {
-        let Ok(t) = std::fs::read_to_string(&f) else { continue };
-        let Ok(mut l) = serde_json::from_str::<Vec<String>>(&t) else { continue };
-        let mut changed = false;
-        for x in l.iter_mut() { if key(std::path::Path::new(x.as_str())) == key(&dir) { *x = new.clone(); changed = true; } }
-        if changed { let _ = std::fs::write(&f, serde_json::to_string(&l).unwrap_or_default()); }
-    }
-    trophies::folder_renamed(&app, &folder, &new);
+    folder_moved(&app, &folder, &new);
     log::line("INFO", "games", &format!("a game's folder renamed: \"{cur}\" -> \"{}\"", target.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default()));
     Ok(new)
+}
+/// Whether a game's trophy list was found by its name (Game Settings > Title asks then whether
+/// the list follows the new name or stays): from what's kept here, the same offline.
+#[tauri::command(async)]
+fn game_trophies_by_name(app: AppHandle, user: String, folder: String, title: String, launch: String) -> bool {
+    trophies::list_by_name(&app, &user, &trophies::GameRef { folder, title, launch, stamp: String::new() })
+}
+/// The games whose trophy lists were found by their names (Game Settings shows Change Trophy List
+/// for them): their folders. From what's kept here, the same offline.
+#[tauri::command(async)]
+fn games_trophies_by_name(app: AppHandle, user: String, games: Vec<trophies::GameRef>) -> Vec<String> {
+    games.into_iter().filter(|g| trophies::list_by_name(&app, &user, g)).map(|g| g.folder).collect()
+}
+/// Game Settings > Change Trophy List: the trophy list of the game title typed, looked up as the
+/// game's own would be. A list found that isn't the one it has: its list from now on ("trophyTitle"
+/// in its game.json; the scraping options look its art up by it first, gameart::art_names -- nothing
+/// is scraped now). Nothing found, or the same list: nothing changes.
+/// { list: "changed" | "same" | "none" | "offline" | "failed" }
+#[tauri::command(async)]
+fn game_trophy_list_change(app: AppHandle, user: String, folder: String, title: String, launch: String) -> serde_json::Value {
+    let title = title.trim().to_string();
+    let dir = std::path::PathBuf::from(&folder);
+    let name = dir.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let out = |list: &str| serde_json::json!({ "list": list });
+    if title.is_empty() || !dir.is_dir() { return out("none"); }
+    if !net::online() {
+        log::line("INFO", "trophies", &format!("{name}: Change Trophy List to \"{title}\" without an internet connection: nothing changed (\"No new trophy list found\")"));
+        return out("offline");
+    }
+    let g = trophies::GameRef { folder: folder.clone(), title: title.clone(), launch, stamp: String::new() };
+    let l = trophies::src_by_title(&app, &user, &g);
+    let now = l.now.clone().unwrap_or_else(|| "none".into());
+    let list = match &l.found {
+        Err(()) => { log::line("WARN", "trophies", &format!("{name}: Change Trophy List to \"{title}\": the lookup couldn't be made (a store not answering): nothing changed, its list stays ({now})")); "failed" }
+        Ok(None) => { log::line("INFO", "trophies", &format!("{name}: Change Trophy List to \"{title}\": no trophy list found under that title: its list stays ({now})")); "none" }
+        Ok(Some(f)) if l.same => { log::line("INFO", "trophies", &format!("{name}: Change Trophy List to \"{title}\": the same list it has ({f}): nothing changed")); "same" }
+        Ok(Some(f)) => { log::line("INFO", "trophies", &format!("{name}: Change Trophy List to \"{title}\": {f}, {} (it had {now}); its art looked up by this title first from now on, when a scraping option is used", if l.how.is_empty() { "found".to_string() } else { l.how.clone() })); "changed" }
+    };
+    if list == "changed" {
+        let _ = library::patch_meta(&dir, &[("trophyTitle", serde_json::Value::from(title.clone()))]);
+        trophies::renamed(&folder);
+    }
+    out(list)
 }
 /// Whether a game is told apart by more than its name (its own IDs, a Steam emulator's or
 /// Steam's files, a store's files, a PS3 game's data): renaming it changes nothing then.
@@ -342,6 +491,9 @@ fn game_renamed_pending(app: AppHandle, user: String) -> Vec<String> {
     }
     done
 }
+/// Whether games renamed without the internet are still waiting for it (looked for every minute).
+#[tauri::command]
+fn game_renamed_waiting(app: AppHandle) -> bool { !renamed_pending(&paths::data_dir(&app).join("renamed_pending.json")).is_empty() }
 fn renamed_pending(file: &std::path::Path) -> Vec<String> {
     std::fs::read_to_string(file).ok().and_then(|t| serde_json::from_str::<Vec<String>>(&t).ok()).unwrap_or_default()
 }
@@ -488,7 +640,7 @@ fn ps3_files_found_in_any_permutation() {
 #[tauri::command(async)]
 fn content_writable(app: AppHandle) -> serde_json::Value {
     let dir = paths::content_root(&app);
-    let data = dir.join("data");
+    let data = dir.join("Data");
     let test = data.join(".write_test");
     let ok = std::fs::create_dir_all(&data).is_ok() && std::fs::write(&test, b"x").is_ok();
     let _ = std::fs::remove_file(&test);
@@ -513,8 +665,10 @@ fn section_delete_folder(app: AppHandle, section: String, sub: Option<String>) -
     let mut p = root.join(sections::safe_name(&section));
     if let Some(s) = sub.filter(|s| !s.trim().is_empty()) { p = p.join(sections::safe_name(&s)); }
     // never anything outside the content folder, nor one of the system's own folders
-    let reserved = ["Games", "Music", "Photos", "Videos", "Subtitles", "Themes", "Fonts", "Browser", "data"];
-    if p == root || !p.starts_with(&root) || reserved.iter().any(|r| p == root.join(r)) { return Err("not a section folder".into()); }
+    let reserved = ["Games", "Music", "Photos", "Videos", "Subtitles", "Themes", "Fonts", "Browser", "Data"];
+    // (any capitals: Windows sees one folder)
+    let is_reserved = p.parent() == Some(root.as_path()) && p.file_name().map(|n| reserved.iter().any(|r| n.to_string_lossy().eq_ignore_ascii_case(r))).unwrap_or(false);
+    if p == root || !p.starts_with(&root) || is_reserved { return Err("not a section folder".into()); }
     if !p.exists() { return Ok(false); }
     std::fs::remove_dir_all(&p).map_err(|e| e.to_string())?;
     Ok(true)
@@ -591,7 +745,10 @@ fn launch_game(app: AppHandle, folder: String, launch: String, args: Vec<String>
     // showing black, silent, until then)
     #[cfg(windows)]
     launcher::allow_game_foreground();
-    let r = launcher::launch(&folder, &launch, &args);
+    // (an Epic Games game: its link made again from Epic's record first -- one recognized with an
+    // add-on's link fixed --, then started through the Epic Games Launcher however it can be)
+    let launch = if launch.starts_with("com.epicgames.launcher://") { gamesrc::epic_relink(std::path::Path::new(&folder)).unwrap_or(launch) } else { launch };
+    let r = if launch.starts_with("com.epicgames.launcher://") { launcher::launch_epic(&folder, &launch, &args) } else { launcher::launch(&folder, &launch, &args) };
     // (in the log: what was started, or why it couldn't be)
     let name = std::path::Path::new(&folder).file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     if r.ok { log::line("INFO", "game", &format!("started \"{name}\" ({launch}), pid {:?}", r.pid)); if let Some(p) = r.pid { launcher::note_quick_exit(p, name.clone()); } }
@@ -733,11 +890,21 @@ fn themes_custom(app: AppHandle) -> Vec<serde_json::Value> {
 /// files they use: `files` maps the path in the zip to the file on disk.
 #[tauri::command(async)]
 /// `p3t`: the folder of the PS3 theme (unpacked) whose background / overlay it
-/// keeps, all of it going in the zip's p3t/ folder.
-fn custom_theme_create(app: AppHandle, name: String, settings: serde_json::Value, files: std::collections::HashMap<String, String>, p3t: Option<String>) -> Result<String, String> {
+/// keeps, all of it going in the zip's p3t/ folder; `ps3_overlay`: the PS3 Overlay in use (its
+/// folder), all of it going in its ps3overlay/ folder; `cursor_set`: the Browser Cursor set in use
+/// (its folder), all of it going in its cursor/ folder.
+fn custom_theme_create(app: AppHandle, name: String, settings: serde_json::Value, files: std::collections::HashMap<String, String>, p3t: Option<String>, ps3_overlay: Option<String>, cursor_set: Option<String>) -> Result<String, String> {
     let mut list: Vec<(String, std::path::PathBuf)> = files.into_iter().map(|(k, v)| (k, std::path::PathBuf::from(v))).collect();
     if let Some(d) = p3t { list.extend(themes::p3t_folder_files(std::path::Path::new(&d))); }
-    themes::create_custom(&paths::themes_dir(&app), &name, &settings, &list).map(|p| p.display().to_string())
+    if let Some(d) = ps3_overlay { list.extend(themes::folder_files(std::path::Path::new(&d), "ps3overlay")); }
+    if let Some(d) = &cursor_set { list.extend(themes::folder_files(std::path::Path::new(d), "cursor")); }
+    let made = themes::create_custom(&paths::themes_dir(&app), &name, &settings, &list).map(|p| p.display().to_string());
+    match &made {
+        Ok(p) => log::line("INFO", "themes", &format!("Custom Theme \"{name}\" made ({} files{}): {p}", list.len(),
+            cursor_set.as_deref().map(|d| format!(", the Browser Cursor set {d}")).unwrap_or_default())),
+        Err(e) => log::line("ERROR", "themes", &format!("Custom Theme \"{name}\" couldn't be made: {e}")),
+    }
+    made
 }
 
 /// A Custom Theme's Delete Theme: its .zip (only one in the Themes folder) deleted; its unpacked
@@ -756,6 +923,41 @@ fn custom_theme_delete(app: AppHandle, file: String) -> Result<(), String> {
 fn theme_extract(app: AppHandle, dir: String, name: String) -> Result<String, String> {
     themes::extract_p3t(std::path::Path::new(&dir), &paths::theme_extraction_dir(&app), &name).map(|p| p.display().to_string())
 }
+
+/// One part of a PS3 theme (icons, sounds, background, pointers, overlay) added to its own content
+/// folder (Icon Sets, Sound Effect Sets, Photos, cursor sets, PS3 Overlays), named `name`.
+#[tauri::command(async)]
+fn theme_extract_part(app: AppHandle, dir: String, name: String, part: String) -> Result<String, String> {
+    let roots = themes::PartRoots { icon: paths::icon_themes_dir(&app), sound: paths::sound_effects_dir(&app), photos: paths::photos_dir(&app),
+        cursor: paths::cursor_dir(&app), overlay: paths::ps3_overlay_dir(&app) };
+    let p = themes::extract_part(std::path::Path::new(&dir), &part, &name, &roots)?;
+    log::line("INFO", "themes", &format!("{part} of {name} extracted to {}", p.display()));
+    Ok(p.display().to_string())
+}
+/// A set's folder: Icon Sets, Sound Effect Sets, cursor sets or PS3 Overlays.
+fn set_root(app: &AppHandle, kind: &str) -> Result<std::path::PathBuf, String> {
+    Ok(match kind { "icon" => paths::icon_themes_dir(app), "sound" => paths::sound_effects_dir(app), "cursor" => paths::cursor_dir(app),
+        "overlay" => paths::ps3_overlay_dir(app), _ => return Err("unknown kind".into()) })
+}
+/// Change Name: a set's folder and .json renamed; a Custom Theme's .zip and theme.json. The new folder / file.
+#[tauri::command(async)]
+fn theme_rename(app: AppHandle, kind: String, path: String, name: String) -> Result<String, String> {
+    if name.trim().is_empty() { return Err("no name".into()); }
+    let p = if kind == "custom" { themes::rename_custom(std::path::Path::new(&path), &paths::themes_dir(&app), &name)? }
+        else { themes::rename_set(std::path::Path::new(&path), &set_root(&app, &kind)?, &name)? };
+    Ok(p.display().to_string())
+}
+/// Delete: a set's folder (Icon Sets, Sound Effect Sets, cursor sets, PS3 Overlays).
+#[tauri::command(async)]
+fn theme_set_delete(app: AppHandle, kind: String, dir: String) -> Result<(), String> {
+    themes::delete_set(std::path::Path::new(&dir), &set_root(&app, &kind)?)
+}
+/// The cursor sets in the cursor folder.
+#[tauri::command(async)]
+fn themes_cursor(app: AppHandle) -> Vec<serde_json::Value> { themes::list_cursor_sets(&paths::cursor_dir(&app)) }
+/// The PS3 Overlays in the PS3 Overlay folder.
+#[tauri::command(async)]
+fn themes_overlay(app: AppHandle) -> Vec<serde_json::Value> { themes::list_ps3_overlays(&paths::ps3_overlay_dir(&app)) }
 
 /// The Icon Themes in the Icon folder.
 #[tauri::command(async)]
@@ -809,9 +1011,12 @@ fn sync_due(kind: &str) -> bool {
 /// Music / Photos / Videos: the app's folder (files and shortcuts). New files
 /// in the source folders get their shortcuts first, so what was added shows
 /// without a restart. Runs off the main thread; tags etc. are only read for
-/// files that are new or changed (see medialib).
+/// files that are new or changed (see medialib). quick (Square's sort): only the app's own folder
+/// looked at -- the source folders aren't walked for new files, as the Game column's Square only
+/// looks at the Games folder --.
 #[tauri::command(async)]
-fn list_media(app: AppHandle, kind: String) -> Vec<MediaItem> {
+fn list_media(app: AppHandle, kind: String, quick: Option<bool>) -> Vec<MediaItem> {
+    let quick = quick.unwrap_or(false);
     let index = paths::data_dir(&app).join("media_index.json");
     let record = paths::data_dir(&app).join("media_links.json");
     let covers = paths::covers_dir(&app);
@@ -820,11 +1025,14 @@ fn list_media(app: AppHandle, kind: String) -> Vec<MediaItem> {
     let none = |_: usize, _: usize| {};
     match kind.as_str() {
         "music" | "photo" | "video" => {
+            let t0 = std::time::Instant::now();
             let (dir, sources) = media_dirs(&app, &kind);
             // the source folders are looked through at most every few seconds
             // (a column opened twice in a row doesn't walk them twice)
-            if !sources.is_empty() && sync_due(&kind) { medialib::sync_links(&kind, &sources, &dir, &record, &none); }
+            if !quick && !sources.is_empty() && sync_due(&kind) { medialib::sync_links(&kind, &sources, &dir, &record, &none); }
             let mut items = medialib::list(&[dir], &kind, &index, &ex, &none);
+            log::line("INFO", "media", &format!("{kind} library read{}: {} file{}, {} ms", if quick { " (Square: its own folder only, the source folders not looked through)" } else { "" },
+                items.len(), if items.len() == 1 { "" } else { "s" }, t0.elapsed().as_millis()));
             if kind == "video" {
                 // the icon picked with "Change Icon" in the video player
                 for it in items.iter_mut() {
@@ -857,13 +1065,13 @@ fn list_media(app: AppHandle, kind: String) -> Vec<MediaItem> {
 /// A short fingerprint of a media library ("music" / "photo" / "video"): it
 /// changes when its files do (added, removed, renamed, changed). The app reads
 /// the whole list again only when it changed. New files in the source folders
-/// get their shortcuts first, as list_media does.
+/// get their shortcuts first, as list_media does (not with quick: Square's sort, see list_media).
 #[tauri::command(async)]
-fn media_fingerprint(app: AppHandle, kind: String) -> String {
+fn media_fingerprint(app: AppHandle, kind: String, quick: Option<bool>) -> String {
     if !matches!(kind.as_str(), "music" | "photo" | "video") { return String::new(); }
     let record = paths::data_dir(&app).join("media_links.json");
     let (dir, sources) = media_dirs(&app, &kind);
-    if !sources.is_empty() && sync_due(&kind) { medialib::sync_links(&kind, &sources, &dir, &record, &|_, _| {}); }
+    if !quick.unwrap_or(false) && !sources.is_empty() && sync_due(&kind) { medialib::sync_links(&kind, &sources, &dir, &record, &|_, _| {}); }
     medialib::fingerprint(&[dir], &kind)
 }
 
@@ -1010,6 +1218,7 @@ fn music_cover(path: String) -> Option<String> {
 fn quit_app(app: AppHandle) {
     // (the page's Close System key, still held from a press in another program)
     if quitkey::held_from_elsewhere() { log::line("INFO", "system", "Close System pressed in another program: ignored"); return; }
+    display::on_exit();
     cursorlock::release_now();
     browser::on_app_exit(&app);
     maybe_cleanup_temp(&app);
@@ -1088,7 +1297,7 @@ fn clear_cache(app: AppHandle, category: String) -> Result<(), String> {
         // (and their small copies, as shown in the folders' icons and the lists)
         let dirs = paths::thumbs_dirs(&app);
         medialib::reread_covers(&paths::data_dir(&app).join("media_index.json"), &covers, audio::ffmpeg_path(&app).as_deref(),
-            &|c| { let _ = thumbs::thumb(c, &dirs, false, None); }, &progress_fn(&app, "cache:covers-read"));
+            &|c| { let _ = thumbs::thumb(c, &dirs, false, None, None); }, &progress_fn(&app, "cache:covers-read"));
     }
     Ok(())
 }
@@ -1115,7 +1324,7 @@ fn maybe_cleanup_temp(app: &AppHandle) {
 /// to be made anew after a game; see focus.rs).
 pub(crate) fn build_main_window(handle: &AppHandle) -> tauri::Result<()> {
     // The main window is created here (not in tauri.conf.json) so the
-    // webview keeps its data in content/data/webview inside the app
+    // webview keeps its data in content/Data/webview inside the app
     // folder instead of AppData.
     // sounds (the boot chime) may play before any click or key press.
     // CalculateNativeWinOcclusion off: the page doesn't stop drawing when
@@ -1143,6 +1352,15 @@ pub(crate) fn build_main_window(handle: &AppHandle) -> tauri::Result<()> {
 
 /// The menus' browser settings (the trophy pop-up's window shares its browser data, so it uses the same).
 pub fn webview_args(handle: &AppHandle) -> String {
+    // (worked out once a run: every window on the page's data folder -- the app's, the trophy pop-up's,
+    // the hidden PlayStation-version page, the window made anew after a game -- must start WebView2 with
+    // the same options as the one already running, or WebView2 refuses to make it. VSync changed in the
+    // settings, read anew, gave the next ones different options: no trophy pop-up over the games, no
+    // PlayStation versions found, until a restart -- the setting itself takes effect at the next start)
+    static ARGS: std::sync::OnceLock<String> = std::sync::OnceLock::new();
+    ARGS.get_or_init(|| webview_args_now(handle)).clone()
+}
+fn webview_args_now(handle: &AppHandle) -> String {
     // (--disable-lcd-text: every text smoothed alike, in shades of grey. Without it, text drawn
     // on something solid -- a friend's comment in its white bubble, some names and games -- was
     // drawn with Windows' coloured edges (ClearType), sharp and jagged beside the rest, which is
@@ -1155,8 +1373,39 @@ pub fn webview_args(handle: &AppHandle) -> String {
     args
 }
 
+/// The media:// scheme (see run()).
+pub(crate) fn media_protocol<R: tauri::Runtime>(b: tauri::Builder<R>) -> tauri::Builder<R> {
+    // media://…/<path>: the songs, videos and pictures from disk (assetUrl, api.js), read on a
+    // thread of their own -- asset:// read them on the window's own thread: a read that waited (a
+    // drive waking up) held the whole window, the menus jumping on after (media.rs media_serve) --
+    b.register_asynchronous_uri_scheme_protocol("media", |_ctx, request, responder| {
+        let raw = request.uri().path().trim_start_matches('/').to_string();
+        let head = request.method() == tauri::http::Method::HEAD;
+        // (a page's check before asking with a Range: allowed)
+        if request.method() == tauri::http::Method::OPTIONS {
+            if let Ok(r) = tauri::http::Response::builder().status(204).header("Access-Control-Allow-Origin", "*")
+                .header("Access-Control-Allow-Headers", "range").header("Access-Control-Allow-Methods", "GET, HEAD").body(Vec::new()) { responder.respond(r); }
+            return;
+        }
+        let range = request.headers().get("range").and_then(|v| v.to_str().ok()).map(str::to_string);
+        std::thread::spawn(move || {
+            let path = std::path::PathBuf::from(thumbs::percent_decode(&raw));
+            let t = std::time::Instant::now();
+            let (status, headers, body) = media::media_serve(&path, head, range.as_deref());
+            // (a slow read: told, as it's what used to hold the window)
+            if t.elapsed() > std::time::Duration::from_millis(500) {
+                log::line("INFO", "media", &format!("{} read in {} ms ({}; a drive waking up or a busy disk -- the window went on meanwhile)",
+                    path.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default(), t.elapsed().as_millis(), range.as_deref().unwrap_or("all of it")));
+            }
+            let mut res = tauri::http::Response::builder().status(status);
+            for (k, v) in headers { res = res.header(k, v); }
+            if let Ok(r) = res.body(body) { responder.respond(r); }
+        });
+    })
+}
+
 pub fn run() {
-    tauri::Builder::default()
+    media_protocol(tauri::Builder::default())
         // thumb://…/<path>: a picture's small copy for lists and grids (thumbs.rs),
         // made on its own thread so the page never waits on it
         .register_asynchronous_uri_scheme_protocol("thumb", |ctx, request, responder| {
@@ -1164,16 +1413,55 @@ pub fn run() {
             let raw = request.uri().path().trim_start_matches('/').to_string();
             // ?still=1: a still picture for a grid square (a video's frame, a GIF's first frame)
             let still = request.uri().query().map(|q| q.split('&').any(|kv| kv == "still=1")).unwrap_or(false);
+            // ?box=WxH: the size it's shown at when chosen, at the app's resolution (an XMB row's)
+            let bx = request.uri().query().and_then(|q| q.split('&').find_map(|kv| kv.strip_prefix("box=")).and_then(thumbs::parse_box));
             std::thread::spawn(move || {
                 let path = std::path::PathBuf::from(thumbs::percent_decode(&raw));
                 let dirs = paths::thumbs_dirs(&app);
                 let ff = if still { audio::ffmpeg_path(&app) } else { None };
                 let res = tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
-                let res = match thumbs::thumb(&path, &dirs, still, ff.as_deref()) {
+                let res = match thumbs::thumb(&path, &dirs, still, ff.as_deref(), bx) {
                     Some((bytes, mime)) => res.status(200).header("Content-Type", mime).header("Cache-Control", "no-cache").body(bytes),
                     None => res.status(404).body(Vec::new()),
                 };
                 if let Ok(r) = res { responder.respond(r); }
+            });
+        })
+        // smooth://…/?src=&w=&h=&lv=: a media picture's smoothed copy, saved (smooth.rs): GET reads
+        // it, POST (its PNG) saves it in the place of the one before; on its own thread
+        .register_asynchronous_uri_scheme_protocol("smooth", |ctx, request, responder| {
+            let app = ctx.app_handle().clone();
+            let res = || tauri::http::Response::builder().header("Access-Control-Allow-Origin", "*");
+            if request.method() == tauri::http::Method::OPTIONS {
+                if let Ok(r) = res().status(204).header("Access-Control-Allow-Headers", "content-type").header("Access-Control-Allow-Methods", "GET, POST").body(Vec::new()) { responder.respond(r); }
+                return;
+            }
+            let post = request.method() == tauri::http::Method::POST;
+            let q = request.uri().query().unwrap_or("").to_string();
+            let body = if post { request.body().clone() } else { Vec::new() };
+            std::thread::spawn(move || {
+                let dirs = paths::smooth_dirs(&app);
+                let r = match smooth::parse_query(&q) {
+                    None => res().status(400).body(Vec::new()),
+                    // (the page's screen settled: the other screen sizes' copies go)
+                    Some(smooth::Ask::Keep(scr)) => {
+                        let n = smooth::keep(&dirs, &scr);
+                        if n > 0 { log::line("INFO", "media", &format!("smoothed picture copies: {n} made for another screen size deleted (now {scr})")); }
+                        res().status(204).body(Vec::new())
+                    }
+                    Some(smooth::Ask::Copy(src, w, h, lv, scr)) if post => {
+                        if smooth::save(&dirs, &src, w, h, lv, &scr, &body) { res().status(204).body(Vec::new()) }
+                        else {
+                            log::line("WARN", "media", &format!("smoothed copy of {src} ({w}x{h}, level {:.2}): couldn't be saved ({} bytes)", lv as f64 / 100.0, body.len()));
+                            res().status(400).body(Vec::new())
+                        }
+                    }
+                    Some(smooth::Ask::Copy(src, w, h, lv, scr)) => match smooth::get(&dirs, &src, w, h, lv, &scr) {
+                        Some(b) => res().status(200).header("Content-Type", "image/png").header("Cache-Control", "no-store").body(b),
+                        None => res().status(404).body(Vec::new()),
+                    },
+                };
+                if let Ok(r) = r { responder.respond(r); }
             });
         })
         .plugin(tauri_plugin_dialog::init())
@@ -1195,7 +1483,11 @@ pub fn run() {
                 let h = app.handle().clone();
                 thumbs::IN_APP_DIR.store(current_settings(&h).behavior.cache_in_app_dir, std::sync::atomic::Ordering::Relaxed);
                 std::thread::spawn(move || {
-                    thumbs::sweep(&paths::thumbs_dirs(&h));
+                    // (and any copy made for a box before: the rows use the plain ones again)
+                    thumbs::keep_sizes(&paths::thumbs_dirs(&h), &[]);
+                    // (the media pictures' smoothed copies of pictures changed or gone since)
+                    let n = smooth::sweep(&paths::smooth_dirs(&h));
+                    if n > 0 { log::line("INFO", "media", &format!("smoothed picture copies: {n} of pictures changed or gone since deleted")); }
                     // (the decoded songs and converted videos of files changed or gone since)
                     audio::sweep_decoded(&h);
                     video::sweep_copies(&h);
@@ -1220,6 +1512,8 @@ pub fn run() {
             // trophies: watched while their games run (trophies.rs); Steam
             // Friends' pictures from a session that didn't close cleanly: gone
             trophies::start_watch(handle.clone());
+            // (MaXMB's window thread: logged if it stops answering -- frozen --, and when it does again)
+            focus::start_thread_watch(handle.clone());
             steamfriends::clear_cache(handle);
             // undo a browser session that didn't get cleaned up + daily LibreWolf update
             browser::on_app_start(handle);
@@ -1234,8 +1528,16 @@ pub fn run() {
             Ok(())
         })
         .on_window_event(|window, event| {
+            // (MaXMB's own window only: a sign-in window getting the focus handed it straight back to
+            // MaXMB's -- the sign-in window and MaXMB's taking the front from each other --, and one
+            // closing ran MaXMB's own closing: the browser's session closed, the cursors put back, the
+            // temporary files deleted with Delete Temporary Files on, while MaXMB went on)
+            if window.label() != "main" { return; }
             // Whenever the window is (re)activated, hand focus to the webview so the
             // gamepad keeps polling while the app is the active window.
+            // (Display Settings > Resolution in full screen: the screen's resolution set again back in the
+            // window, Windows' own put back when it's left)
+            if let tauri::WindowEvent::Focused(on) = event { display::focused(&window.app_handle(), *on); }
             if matches!(event, tauri::WindowEvent::Focused(true)) {
                 // (back in the window while a game runs: its hidden page shows again)
                 focus::window_focused(&window.app_handle());
@@ -1254,13 +1556,21 @@ pub fn run() {
                     return;
                 }
                 log::line("INFO", "system", "the window was asked to close: closing");
+                display::on_exit();
                 cursorlock::release_now();
                 browser::on_app_exit(&window.app_handle());
                 maybe_cleanup_temp(&window.app_handle());
             }
         })
         .invoke_handler(tauri::generate_handler![
-            log::log_write,
+            log::log_lines,
+            display::set_display_resolution,
+            theme_extract_part,
+            theme_rename,
+            theme_set_delete,
+            themes_cursor,
+            themes_overlay,
+            browser::browser_cursor_set,
             ps3_file,
             content_writable,
             scan_library,
@@ -1280,7 +1590,7 @@ pub fn run() {
             game_sources_remove,
             game_sources_added,
             pick_folder,
-            launch_game, game_mode_end, focus::page_focus, focus::page_alive, focus::resume_after_game, pick_file, image_has_alpha, game_media_set, game_scrape, game_art_steam, game_art_db, game_renamed, game_renamed_pending, game_known_by_id, game_folder_rename,
+            launch_game, game_mode_end, focus::page_focus, focus::page_alive, focus::resume_after_game, pick_file, image_has_alpha, game_media_set, game_scrape, game_art_steam, game_art_db, game_renamed, game_renamed_pending, game_renamed_waiting, game_known_by_id, game_trophies_by_name, games_trophies_by_name, game_trophy_list_change, game_folder_rename,
             list_users,
             create_user,
             save_user,
@@ -1321,6 +1631,7 @@ pub fn run() {
             media_source_remove,
             music_cover,
             audio::decode_audio,
+            audio::decoded_known,
             app_info,
             quit_app,
             quitkey::set_quit_key,
@@ -1341,10 +1652,13 @@ pub fn run() {
             accounts::accounts_view,
             accounts::account_set,
             accounts::account_login,
+            browser::signin_type,
             accounts::account_logout,
             accounts::account_remove_all,
             trophies::trophies_cached,
             trophies::trophies_refresh,
+            trophies::trophies_background,
+            trophies::trophies_bg_hold,
             trophies::trophies_sync_cancel,
             trophies::trophies_game_off,
             trophies::trophies_game_has_local,
@@ -1368,4 +1682,71 @@ pub fn run() {
             // closing: Steam Friends' pictures deleted
             if let tauri::RunEvent::Exit = ev { steamfriends::clear_cache(app); }
         });
+}
+
+#[cfg(test)]
+mod webview_args_tests {
+    /// Every window on the page's data folder starts WebView2 with the options of the first: VSync
+    /// changed in the settings meanwhile (it takes effect at the next start) doesn't change them -- the
+    /// trophy pop-up's window and the hidden PlayStation-version page made after it would be refused.
+    #[test]
+    fn the_webviews_options_stay_those_of_the_first_window() {
+        if std::env::var("XMB_APP_TEST").ok().as_deref() != Some("1") { return; }
+        let content = std::env::temp_dir().join(format!("xmb_wvargs_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&content);
+        std::env::set_var("PS3XMB_CONTENT", &content);
+        let app = tauri::Builder::default().any_thread().build(tauri::generate_context!()).expect("the app");
+        let h = app.handle().clone();
+        let mut s = crate::current_settings(&h);
+        s.behavior.vsync = true; crate::settings::save(&crate::paths::settings_file(&h), &s).unwrap();
+        let first = crate::webview_args(&h);
+        assert!(!first.contains("--disable-gpu-vsync"));
+        s.behavior.vsync = false; crate::settings::save(&crate::paths::settings_file(&h), &s).unwrap();
+        assert!(crate::webview_args_now(&h).contains("--disable-gpu-vsync"), "the setting itself is read");
+        assert_eq!(crate::webview_args(&h), first, "the windows made after it: the first one's options");
+        let _ = std::fs::remove_dir_all(&content);
+    }
+}
+
+#[cfg(test)]
+mod handle_tests {
+    /// Copies of the app's handle made and dropped on many threads at once (every task of MaXMB's
+    /// does that: trophies in the background, friends, media) leave the app whole. Before tauri
+    /// 2.13 (tauri-runtime-wry 2.13.0), each copy changed a count tao keeps for the windows without
+    /// atomics: threads doing it at the same moment lost counts, it reached 0 while still in use and
+    /// the heap was corrupted (Windows: 0xC0000374 after a long time; here glibc aborting). A race:
+    /// on a 2-core machine the old versions crashed here about one run in eight (the trophy soak,
+    /// 25 minutes, every time); the more cores, the likelier.
+    #[test]
+    fn handle_copies_on_many_threads_leave_the_app_whole() {
+        if std::env::var("XMB_APP_TEST").ok().as_deref() != Some("1") { return; }
+        let content = std::env::temp_dir().join(format!("xmb_handles_{}", std::process::id()));
+        let _ = std::fs::create_dir_all(&content);
+        std::env::set_var("PS3XMB_CONTENT", &content);
+        let app = tauri::Builder::default().any_thread().build(tauri::generate_context!()).expect("the app");
+        let h = app.handle().clone();
+        let rounds: usize = std::env::var("XMB_HANDLE_ROUNDS").ok().and_then(|s| s.parse().ok()).unwrap_or(1_500_000);
+        std::thread::scope(|sc| {
+            for t in 0..8 {
+                let h = h.clone();
+                sc.spawn(move || {
+                    // (copies kept a moment, as a task keeps them, then dropped together)
+                    let mut keep = Vec::with_capacity(64);
+                    for i in 0..rounds {
+                        keep.push(h.clone());
+                        if keep.len() > 32 + (i + t) % 32 { keep.clear(); }
+                        // (the paths a task asks for meanwhile: small allocations, as the syncs')
+                        if i % 64 == 0 { let _ = crate::paths::trophies_dir(&h).join("x.json"); }
+                    }
+                });
+            }
+        });
+        // (still whole: a window made and its page asked through the handle)
+        let w = tauri::WebviewWindowBuilder::new(&h, "handles", tauri::WebviewUrl::External("about:blank".parse().unwrap()))
+            .visible(false).data_directory(content.join("wv")).build().expect("a window after the copies");
+        assert_eq!(w.label(), "handles");
+        let _ = w.destroy();
+        drop(app);
+        let _ = std::fs::remove_dir_all(&content);
+    }
 }

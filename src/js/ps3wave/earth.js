@@ -2,7 +2,8 @@
 // the console's earth.qrc: its pictures of the Earth (ground, sea and clouds: the 6 faces of a
 // cube, each 2 x 2 tiles of 512 px, file "row_column"), its stars and sun disk, and its 30
 // camera flights (earth/presets/*/earth/camera.path, each with its own settings). On every
-// new song a flight is chosen at random (gaia::startRandomVisTrack) and played from its start.
+// new song a flight is chosen at random (gaia::startRandomVisTrack) and played from its start;
+// one that ends before the song does is followed by another.
 //
 // From the console: the pictures and how they fit on the cube, the flights and how they're
 // played (qglbase's camera path: cubic segments, each key's slope the time-weighted mean of
@@ -100,7 +101,8 @@ void main() { v_p = p; gl_Position = vec4(p, 0.0, 1.0); }
 `;
 // matched to a capture of the console (720p): stars (sparser), the air over the ground, the edge's
 // rim, the glow outside the edge (strength, width), a bluer sea, the sun's glint on it
-const EARTH_TUNE = [1.8, 0.8, 0.22, 0.5, 0.06, 0.008, 0.0, 2.6];
+// (the stars darker than first matched: the console's own, recorded, are barely there)
+const EARTH_TUNE = [1.8, 0.15, 0.22, 0.5, 0.06, 0.008, 0.0, 2.6];
 // Everything per pixel: the ray from the eye, the Earth (radius 1) with its ground, sea and
 // clouds, the atmosphere (radius uAtm) in front of it and around it, the stars and the sun.
 const FS = `#version 300 es
@@ -112,6 +114,7 @@ uniform vec2 uTan;           // tan(fov / 2) * (aspect, 1)
 uniform vec3 uSun;           // towards the sun
 uniform samplerCube uGround, uSpec, uCloud;
 uniform sampler2D uStars, uDisk;
+uniform float uStarLod;
 uniform float uAtm, uKrESun, uKmESun, uKr4PI, uKm4PI, uG, uScale, uScaleDepth;
 uniform vec3 uInvWave;       // 1 / wavelength^4
 uniform vec3 uSunCol;
@@ -165,10 +168,16 @@ void atmo(vec3 eye, vec3 d, float far, bool ground, out vec3 cR, out vec3 cM, ou
   cR = front * uInvWave * uKrESun;
   cM = front * uKmESun;
 }
+// The stars: the console's one tile of them (TiledStars) over each face of a cube round the
+// sky, at the same density everywhere (the face's angles, not its flat projection, which
+// crowds a face's corners) and read at one level of detail for the whole screen (each pixel
+// reading its own made the stars dimmer where the tile was squeezed: patches of sky brighter
+// than others, the tiles showing).
 vec3 starsAt(vec3 d) {
   vec3 a = abs(d); vec2 uv;
   if (a.x >= a.y && a.x >= a.z) uv = d.zy / a.x; else if (a.y >= a.z) uv = d.xz / a.y; else uv = d.xy / a.z;
-  vec3 s = texture(uStars, uv * 1.5 + 0.5).rgb;
+  uv = atan(uv) * (4.0 / 3.14159265);
+  vec3 s = textureLod(uStars, uv * 1.5 + 0.5, uStarLod).rgb;
   return pow(s, vec3(2.1493 * 2.6 * TS_POW)) * uStarsK * TS_K;
 }
 void main() {
@@ -190,9 +199,11 @@ void main() {
     float lit = clamp(nl * 1.2 + 0.05, 0.0, 1.0);
     vec3 r = reflect(d, n);
     float rs = max(dot(r, uSun), 0.0);
-    float spec = (pow(rs, uSeaPow * 6.0) + T_GLINT * (pow(rs, 40.0) * 0.6 + pow(rs, 8.0) * 0.08)) * (sea * uSeaAlbedo * 5.0 + (1.0 - sea) * uLandAlbedo * 2.0) * step(0.0, nl);
+    // (its glint: the sun's small reflection, fading in with the day -- no broad sheen: seen against
+    // the light, along the edge, that one washed the ground out into a white band)
+    float spec = (pow(rs, uSeaPow * 6.0) + T_GLINT * pow(rs, 40.0) * 0.6) * (sea * uSeaAlbedo * 5.0 + (1.0 - sea) * uLandAlbedo * 2.0) * smoothstep(0.0, 0.2, nl);
     vec3 surf = alb * lit * (1.0 - shade * 0.55 * uCloudBlend) + spec;
-    vec3 cl = vec3(cloud * cloud) * (clamp(dot(cp, uSun) * 1.1 + 0.1, 0.0, 1.0)) * uCloudBright * 3.2;
+    vec3 cl = vec3(cloud * cloud) * smoothstep(-0.08, 0.6, dot(cp, uSun)) * uCloudBright * 3.2;
     surf = mix(surf, cl, clamp(cloud * 1.15, 0.0, 1.0));
     vec3 cR, cM, att;
     atmo(uEye, d, e.x, true, cR, cM, att);
@@ -228,7 +239,7 @@ void main() {
     }
   }
   // the sun's glare over everything (when the sun isn't behind the Earth)
-  col += uSunCol * uSunVis * uGlare * (pow(max(mu, 0.0), 1400.0) * 5.0 + pow(max(mu, 0.0), 120.0) * 0.18 + pow(max(mu, 0.0), 12.0) * 0.012);
+  col += uSunCol * uSunVis * uGlare * (pow(max(mu, 0.0), 1400.0) * 5.0 + pow(max(mu, 0.0), 120.0) * 0.18 + pow(max(mu, 0.0), 12.0) * 0.0012);
   // HDR.mnu: exposure and white level
   vec3 x = col * uExposure * 2.2;
   x = x * (1.0 + x / (uWhite * uWhite)) / (1.0 + x);
@@ -304,20 +315,26 @@ export class Earth {
       gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, wrap); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, wrap);
       return t;
     };
-    this.tStars = tex2d(decodeDds(A.file("earth/flashrom/face_neg_z_ul.dds")), gl.REPEAT);
+    const stars = decodeDds(A.file("earth/flashrom/face_neg_z_ul.dds"));
+    this.starSize = stars.width || 512;
+    this.tStars = tex2d(stars, gl.REPEAT);
     this.tDisk = tex2d(decodeDds(A.file("earth/flashrom/disk.dds")), gl.CLAMP_TO_EDGE);
     gl.pixelStorei(gl.UNPACK_COLORSPACE_CONVERSION_WEBGL, gl.BROWSER_DEFAULT_WEBGL);
     this.newTrack();
   }
-  // a new song: a flight picked at random, each as likely, from its start
-  newTrack() {
-    const name = this.presets[Math.floor(Math.random() * this.presets.length)];
+  // a new song: a flight picked at random, each as likely, from its start (and one that has
+  // ended: another one, not the same, so the Earth never stays still with a long song)
+  newTrack(not = null) {
+    const pool = not && this.presets.length > 1 ? this.presets.filter((n) => n !== not) : this.presets;
+    const name = pool[Math.floor(Math.random() * pool.length)];
     this.preset = name;
     this.cur = new Map(this.base);
     for (const [k, v] of this._mnu("earth/presets/" + name + "/earth/")) this.cur.set(k, v);
     const path = parsePath(this.archive.text("earth/presets/" + name + "/earth/camera.path"));
     this.flight = makeFlight(path, this.P("EARTH.FOVY SPACE", 42.5));
     this.speed = (path.opt.speed || 1) * this.P("EARTH.ANIM SPEED", 1);
+    // (a flight the file says goes round again: loop=1 -- none of the console's own do)
+    this.loop = path.opt.loop > 0;
     this.t = 0;
   }
   _sunDir() {
@@ -340,7 +357,13 @@ export class Earth {
     const L = nrm(this._sunDir());
     // is the sun behind the Earth (for its glare)?
     const e = cam.eye, b = e[0] * L[0] + e[1] * L[1] + e[2] * L[2], cc = e[0] * e[0] + e[1] * e[1] + e[2] * e[2] - 1;
-    const sunVis = b > 0 || b * b - cc < 0 ? 1 : 0;
+    // (and on the screen: the console's glare is made from the picture -- its bloom of the sun's
+    // disk --, so a sun outside the shot gives none: a veil over the whole sky otherwise)
+    const sf = L[0] * fwd[0] + L[1] * fwd[1] + L[2] * fwd[2];
+    const sx = sf > 0 ? Math.abs(L[0] * right[0] + L[1] * right[1] + L[2] * right[2]) / (sf * ty * w / h) : 9;
+    const sy = sf > 0 ? Math.abs(L[0] * up[0] + L[1] * up[1] + L[2] * up[2]) / (sf * ty) : 9;
+    const onScreen = Math.min(1, Math.max(0, 1 - (Math.max(sx, sy) - 1) / 0.25));
+    const sunVis = (b > 0 || b * b - cc < 0 ? 1 : 0) * onScreen;
     const P = (x, d) => this.P(x, d), u = this.u;
     const atm = 1.025, wl = [P("ATM.R WAVELENGTH", 0.65), P("ATM.G WAVELENGTH", 0.57), P("ATM.B WAVELENGTH", 0.475)];
     const esun = P("ATM.SUN INTENSITY", 16), kr = 0.0025, km = 0.0010;
@@ -361,6 +384,8 @@ export class Earth {
     gl.uniform1f(u.uStarsK, 0.35 + P("EARTH.STARS WHITENESS", 0.217)); gl.uniform1f(u.uSunVis, sunVis);
     gl.uniform1f(u.uGlare, P("SUN.BRIGHTNESS", 3.4) / 3.4); gl.uniform1f(u.uSunSize, 0.0047 * P("SUN.SOLID ANGLE", 1));
     gl.uniform1f(u.uTime, this.t % 100);
+    // (the stars' level of detail: the tile's pixels per screen pixel, 3 tiles to a quarter turn)
+    gl.uniform1f(u.uStarLod, Math.max(0, Math.log2(3 * this.starSize / (Math.PI / 2) * 2 * ty / h)));
     const T = window.__earthTune || EARTH_TUNE;
     gl.uniform4f(u.uTune0, T[0], T[1], T[2], T[3]); gl.uniform4f(u.uTune1, T[4], T[5], T[6], T[7]);
     const bind = (unit, target, t, name) => { gl.activeTexture(gl.TEXTURE0 + unit); gl.bindTexture(target, t); gl.uniform1i(u[name], unit); };
@@ -374,8 +399,10 @@ export class Earth {
     const loop = (now) => {
       this.raf = requestAnimationFrame(loop);
       const dt = Math.min(0.25, Math.max(0, (now - last) / 1000)); last = now;
-      // (the flight plays at its own speed, and stays at its end)
+      // (the flight plays at its own speed; at its end it goes round again if its file says so,
+      // otherwise another flight, from another place: the Earth never stays still)
       this.t = Math.min(this.flight.length, this.t + dt * this.speed);
+      if (this.flight.length > 0 && this.t >= this.flight.length) { if (this.loop) this.t = 0; else this.newTrack(this.preset); }
       // (drawn about 60 times a second, like the console, however fast the screen)
       if (now - this._drawn < 12.5) return;
       this._drawn = now;

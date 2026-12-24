@@ -283,7 +283,6 @@ export function pruneShades(colorKeys) {
   }
   return n;
 }
-export function shadeCacheSize() { return _cache.size; }
 // Themes no longer in use (PS3 theme, Icon Set, Custom Theme): the shading made
 // for their icons is dropped (with its blob: links), and so is everything made
 // from their pictures that were let go of (`gone`: their blob: links), the
@@ -308,7 +307,6 @@ export function dropThemeShades(live, gone = []) {
   return n;
 }
 // (what's in memory, for checking: the pictures' keys, how many lenses and glow shapes)
-export function shadeCacheInfo() { return { keys: [..._cache.keys()], lenses: _glassMaps.size, glows: _glowMasks.size }; }
 // Cache Management > Delete Icon Shading (or Delete All Cache): every shaded
 // picture, lens and glow shape forgotten too (not only the saved file), so the
 // icons are all made again
@@ -406,6 +404,11 @@ function _shadeIcon(img, colorRgb, key, style, own, crop) {
   const sc = Math.min(S / iw, S / ih); const dw = iw * sc, dh = ih * sc;
   ctx.drawImage(img, (S - dw) / 2, (S - dh) / 2, dw, dh);
   const id = ctx.getImageData(0, 0, S, S); const d = id.data;
+  // ("|solid": Icons > Icon Transparency Off, or an Icon Set's own solid copies: the picture's
+  // body made fully solid first, its edges as soft as they were -- every alpha raised by the same
+  // amount, so its usual alpha becomes 1, as xmb-themes.js _solidIconUrls does -- so the shading
+  // has nothing see-through left in it either)
+  if (String(key).includes("|solid")) solidAlpha(d);
   const alpha = scratchF32("alpha", S * S);
   let pix = null;
   if (own) { pix = scratchU8("pix", S * S * 3); for (let i = 0; i < S * S; i++) { pix[i * 3] = d[i * 4]; pix[i * 3 + 1] = d[i * 4 + 1]; pix[i * 3 + 2] = d[i * 4 + 2]; } }
@@ -461,6 +464,17 @@ function _shadeIcon(img, colorRgb, key, style, own, crop) {
   const url = crop ? _cropUrl(cv, S, dw, dh) : cv.toDataURL();
   _cache.set(ck, url); _added++;
   return url;
+}
+// a picture's see-through body made solid (its alpha raised so its usual alpha is 1, soft edges kept)
+function solidAlpha(d) {
+  const hist = new Uint32Array(256); let n = 0;
+  for (let i = 3; i < d.length; i += 4) if (d[i] >= 96) { hist[d[i]]++; n++; }
+  if (!n) return;
+  let half = n >> 1, typical = 255;
+  for (let v = 96; v < 256; v++) { half -= hist[v]; if (half < 0) { typical = v; break; } }
+  const k = Math.min(6, 255 / Math.max(1, typical));
+  if (k <= 1.001) return;
+  for (let i = 3; i < d.length; i += 4) d[i] = Math.min(255, Math.round(d[i] * k));
 }
 // the middle dw x dh of a shaded square (the picture without the letterbox)
 function _cropUrl(cv, S, dw, dh) {

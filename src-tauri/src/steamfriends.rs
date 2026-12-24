@@ -268,7 +268,7 @@ fn keyless_read(dir: &std::path::Path, own: &str, ids: Vec<String>) -> Option<Ve
 
 // ---- what's kept on this computer, like every other cache: in the Temp folder
 // (%TEMP%\MaXMB\steam_friends\<user>), or with Cache in the App Directory On in
-// the system's own folder (content\data\cache\steam_friends\<user>):
+// the system's own folder (content\Data\cache\steam_friends\<user>):
 // each friend's picture ("<Steam ID>_<picture's hash>.jpg": a new hash is a new
 // picture, the old file deleted), the descriptions (summaries.json) and the
 // list as Steam last gave it (list.json: shown, signed out, with no internet).
@@ -455,14 +455,25 @@ pub async fn steam_friends(app: AppHandle, user: String) -> Result<Value, String
                 None => Err(why.to_string()),
             }
         };
-        if !net::online() { return offline("offline"); }
+        if !net::online() { crate::log::line("INFO", "steam friends", "no internet: the list kept from before"); return offline("offline"); }
+        let _ctx = net::context("steam friends: the friends list");
+        let t0 = Instant::now();
         let mut players: Vec<Value> = Vec::new();
         if acc.steam_key.is_empty() {
             match keyless_players(&dir, &acc.steam_id) { Some(p) => players = p, None => return offline(if net::community_resting() {
                 "Steam is refusing this computer for a few minutes (too many requests)" } else { "Steam didn't answer, or the profile's friends aren't public" }) }
         } else {
         let key = net::enc(&acc.steam_key);
-        let list = net::get_json(&format!("https://api.steampowered.com/ISteamUser/GetFriendList/v1/?key={key}&steamid={}&relationship=friend", net::enc(&acc.steam_id)), &[]);
+        let lr = net::request("GET", &format!("https://api.steampowered.com/ISteamUser/GetFriendList/v1/?key={key}&steamid={}&relationship=friend", net::enc(&acc.steam_id)), &[], None, 25);
+        // (no answer, or refused -- too many asked for, the day's allowance used up, a server
+        // error --: the list kept from before, not one with no friends in it. A friend list that
+        // isn't public (401 / 403) has no friends to show: the user's own card only)
+        if !lr.as_ref().map(|r| r.ok() || r.status == 401 || r.status == 403).unwrap_or(false) {
+            let why = if net::api_resting() { "Steam is refusing this key for a few minutes (too many requests, or the day's allowance used up)" } else { "Steam didn't answer" };
+            crate::log::line("INFO", "steam friends", &format!("{why}: the list kept from before"));
+            return offline(why);
+        }
+        let list = lr.filter(|r| r.ok()).and_then(|r| r.json());
         let mut ids: Vec<String> = list.as_ref().and_then(|v| v["friendslist"]["friends"].as_array().cloned()).unwrap_or_default()
             .iter().filter_map(|f| f["steamid"].as_str().map(|s| s.to_string())).collect();
         ids.insert(0, acc.steam_id.clone());
@@ -472,19 +483,37 @@ pub async fn steam_friends(app: AppHandle, user: String) -> Result<Value, String
             }
         }
         }
-        if players.is_empty() { return offline("Steam didn't answer"); }
-        // (the user's own picture: a changed one replaces the kept avatar)
+        if players.is_empty() { crate::log::line("INFO", "steam friends", "Steam didn't answer: the list kept from before"); return offline("Steam didn't answer"); }
+        crate::log::line("INFO", "steam friends", &format!("list read from Steam ({}): {} players in {} ms", if acc.steam_key.is_empty() { "public pages" } else { "Web API" }, players.len(), t0.elapsed().as_millis()));
         let sid = digits(&acc.steam_id);
-        if let Some(p) = players.iter().find(|p| p["steamid"].as_str() == Some(acc.steam_id.as_str())) { keep_own(&app, &sid, p); }
         {
             let mut g = META.lock().unwrap_or_else(|e| e.into_inner()); let m = g.get_or_insert_with(Default::default); m.clear();
+            let mut names = NAMES.lock().unwrap_or_else(|e| e.into_inner());
+            let names = names.get_or_insert_with(Default::default);
+            for p in &players { names.insert(p["steamid"].as_str().unwrap_or("").to_string(), clean_text(p["personaname"].as_str().unwrap_or(""), NAME_MAX)); }
             for p in &players {
                 m.insert(p["steamid"].as_str().unwrap_or("").to_string(), (p["avatarfull"].as_str().unwrap_or("").to_string(),
                     p["avatarhash"].as_str().unwrap_or("").to_string(), p["communityvisibilitystate"].as_i64().unwrap_or(1) == 3));
             }
         }
-        // (the user's own card: brought up to date here)
-        let _ = detail(&dir, &acc.steam_id);
+        // the user's own picture first, before anything else: a changed one replaces the kept
+        // avatar now, so the cards come with it
+        {
+            let t = Instant::now();
+            if let Some(p) = players.iter().find(|p| p["steamid"].as_str() == Some(acc.steam_id.as_str())) { keep_own(&app, &sid, p); }
+            crate::log::line("INFO", "steam friends", &format!("own picture checked first, {} ms", t.elapsed().as_millis()));
+        }
+        // (the user's own description: brought up to date in the background, after the cards are
+        // shown; told to the page, "steam-own-detail")
+        {
+            let (app, dir, own) = (app.clone(), dir.clone(), acc.steam_id.clone());
+            std::thread::spawn(move || {
+                let t = Instant::now();
+                let d = detail(&dir, &own);
+                crate::log::line("INFO", "steam friends", &format!("own description checked in {} ms", t.elapsed().as_millis()));
+                if let Some((avatar, summary, _)) = d { let _ = app.emit("steam-own-detail", json!({ "avatar": avatar, "summary": summary })); }
+            });
+        }
         prune_pics(&dir, &players.iter().map(|p| digits(p["steamid"].as_str().unwrap_or(""))).collect());
         // (and the trophy levels kept of players who aren't friends any more)
         {
@@ -514,6 +543,7 @@ pub async fn steam_friends(app: AppHandle, user: String) -> Result<Value, String
         *CACHE.lock().unwrap_or_else(|e| e.into_inner()) = Some((user.clone(), Instant::now(), v.clone()));
         drop(list_lock);
         if !changed.is_empty() { privacy_changed(&app, &user, changed); }
+        crate::log::line("INFO", "steam friends", &format!("cards ready: {} friends, {} ms in all", v["friends"].as_array().map(|a| a.len()).unwrap_or(0), t0.elapsed().as_millis()));
         Ok(v)
     }).await.map_err(|e| e.to_string())?
 }
@@ -523,6 +553,13 @@ pub async fn steam_friends(app: AppHandle, user: String) -> Result<Value, String
 /// Steam's hash for it isn't the kept one, a description asked for again at
 /// most every 10 minutes and written only when it changed. Each one with
 /// something new is told to the page ("steam-friend-detail": { id, avatar, summary }).
+/// The friends' names as Steam last listed them (the log).
+static NAMES: Mutex<Option<std::collections::HashMap<String, String>>> = Mutex::new(None);
+/// A friend as the log names them: their name and Steam ID (both always public on Steam).
+fn friend_tag(id: &str) -> String {
+    let name = NAMES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(id).cloned()).unwrap_or_default();
+    if name.is_empty() { format!("friend {id}") } else { format!("{name} ({id})") }
+}
 #[tauri::command]
 pub fn steam_friend_details(app: AppHandle, user: String, ids: Vec<String>) {
     std::thread::spawn(move || {
@@ -538,9 +575,13 @@ pub fn steam_friend_details(app: AppHandle, user: String, ids: Vec<String>) {
             sc.spawn(move || loop {
                 let Some(id) = next.lock().unwrap_or_else(|e| e.into_inner()).next() else { break };
                 if !DBUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id.clone()) { continue; }
+                let _ctx = net::context(&format!("steam friends: {} (picture, description, card colour)", friend_tag(&id)));
                 let d = detail(dir, &id);
                 let known = players.get(&id).and_then(|k| k["p"]["communityvisibilitystate"].as_i64()).map(|v| v != 3);
                 let bg = bg_detail(dir, &id, known);
+                crate::log::line("INFO", "steam friends", &format!("{}: picture and description {}, card colour {}", friend_tag(&id),
+                    match &d { Some((_, _, true)) => "changed (brought up to date)", Some(_) => "checked, unchanged", None => "not read (see the lines above, or not listed yet)" },
+                    match &bg { Some((c, p)) => format!("{}{}", if c.is_empty() { "none".to_string() } else { c.clone() }, if *p { ", profile private" } else { "" }), None => "not asked now (asked at most every 10 minutes)".into() }));
                 // (their public page now says otherwise, and the list didn't show it yet: their
                 // level counted again, or "-")
                 if let Some((_, p)) = bg.as_ref() { if list_private(dir, user, &id, *p) { privacy_changed(app, user, vec![id.clone()]); } }
@@ -667,7 +708,7 @@ pub fn forget_friends(app: &AppHandle, user: &str) {
     *META.lock().unwrap_or_else(|e| e.into_inner()) = None; *ASKED.lock().unwrap_or_else(|e| e.into_inner()) = None;
 }
 
-/// The Steam account's own pictures kept (content\data\cache\steam_avatar):
+/// The Steam account's own pictures kept (content\Data\cache\steam_avatar):
 /// "<Steam ID>_<picture's hash>.jpg".
 fn own_files(dir: &std::path::Path, sid: &str) -> Vec<std::path::PathBuf> {
     fs::read_dir(dir).map(|r| r.flatten().map(|e| e.path())
@@ -766,6 +807,9 @@ pub fn steam_friend_levels(app: AppHandle, user: String, ids: Vec<String>) {
         // (the friends whose profile is private, as the kept list and their pages say)
         let private = private_ids(&dir_of(&app, &user));
         let private = &private;
+        if todo.is_empty() { return; }
+        let (n, t0) = (todo.len(), Instant::now());
+        crate::log::line("INFO", "steam friends", &format!("trophy levels: counting {n} friend{} in the background", if n == 1 { "" } else { "s" }));
         let next = Mutex::new(todo.into_iter());
         std::thread::scope(|sc| for _ in 0..3 {
             let (app, acc, tdir, next, user) = (&app, &acc, &tdir, &next, &user);
@@ -778,13 +822,18 @@ pub fn steam_friend_levels(app: AppHandle, user: String, ids: Vec<String>) {
                 // (a private friend -- the whole profile, or only their games and achievements, found
                 // so the last time --: not counted, nothing asked of Steam; "-" on their card)
                 if private.contains(&id) || crate::trophies::kept_private_fresh(&kept, now_secs()) {
+                    crate::log::line("INFO", "steam friends", &format!("{}: trophy level not counted (private profile)", friend_tag(&id)));
                     BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(&id);
                     LEVELS.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).insert(id.clone(), (None, Instant::now()));
                     let _ = app.emit("steam-friend-level", json!({ "id": id, "level": Value::Null }));
                     continue;
                 }
                 let before = kept.clone();
+                let _ctx = net::context(&format!("steam friends: {} (trophy level)", friend_tag(&id)));
                 let lv = crate::trophies::steam_level_kept(tdir, &acc.steam_key, &id, &mut kept);
+                crate::log::line("INFO", "steam friends", &format!("{}: trophy level {}", friend_tag(&id), match &lv {
+                    Some(Some(l)) => format!("{l}"), Some(None) => "not shown (their games or achievements are private)".into(),
+                    None => "not counted now: Steam didn't answer (see the lines above) -- kept, asked again later".into() }));
                 BUSY.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(Default::default).remove(&id);
                 // (what was read is kept, a count Steam stopped answering in the middle of too)
                 if kept != before {
@@ -797,6 +846,7 @@ pub fn steam_friend_levels(app: AppHandle, user: String, ids: Vec<String>) {
                 let _ = app.emit("steam-friend-level", json!({ "id": id, "level": lv }));
             });
         });
+        crate::log::line("INFO", "steam friends", &format!("trophy levels: {n} counted in {} ms", t0.elapsed().as_millis()));
     });
 }
 static BUSY: Mutex<Option<std::collections::HashSet<String>>> = Mutex::new(None);
@@ -899,205 +949,5 @@ pub fn clear_cache(app: &AppHandle) {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn a_privacy_change_is_counted_once() {
-        // (the public page finds it: the list shows it at once, so the list's own check, a minute
-        // later, finds nothing new; found again with nothing changed: not counted again)
-        let d = std::env::temp_dir().join(format!("xmb_sfonce_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
-        write_json(&d.join("list.json"), &json!({ "me": {}, "friends": [{ "id": "7", "private": false }, { "id": "8", "private": false }] }));
-        assert!(list_private(&d, "u", "7", true));
-        assert!(!list_private(&d, "u", "7", true));
-        let v = read_json(&d.join("list.json")).unwrap();
-        assert_eq!(v["friends"][0]["private"], json!(true));
-        assert_eq!(v["friends"][1]["private"], json!(false));
-        // (public again: once more, once)
-        assert!(list_private(&d, "u", "7", false));
-        assert!(!list_private(&d, "u", "7", false));
-        // (no list kept yet: nothing to compare, nothing counted)
-        let _ = fs::remove_file(d.join("list.json"));
-        assert!(!list_private(&d, "u", "7", true));
-        let _ = fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn descriptions() {
-        assert_eq!(strip_html("  <b>Hi</b> &amp; welcome<br>second"), "Hi & welcome");
-        assert_eq!(strip_html("\n\n  just   text "), "just text");
-        // entities once, numbered ones, a stray "&" and ">"
-        assert_eq!(strip_html("a &amp;lt; b &#39;x&#x27; &#128512; & c > d"), "a &lt; b 'x' \u{1F600} & c > d");
-        // a drawing's rows of symbols are passed over for the line that says something
-        assert_eq!(strip_html("░░░▄▄▄░░░<br>▀▀▀███▀▀▀<br>hello there"), "hello there");
-        assert_eq!(strip_html("░░░▄▄▄░░░<br>▀▀▀███▀▀▀"), "░░░▄▄▄░░░");
-        assert_eq!(strip_html("\u{1F600}\u{1F525}"), "\u{1F600}\u{1F525}");
-        assert_eq!(strip_html("<script>alert(1)</script><img src=x onerror=y>hi"), "alert(1)hi");
-    }
-    #[test]
-    fn odd_text() {
-        // control and invisible characters, direction overrides, odd spaces
-        assert_eq!(clean_text("a\u{0}b\u{7}\tc\u{200B}d\u{202E}e\u{FEFF}  f\u{3000}g\u{2800}h", 99), "ab cde f g h");
-        // a pile of accents: two kept
-        let z = format!("Z{}a", "\u{0301}".repeat(40));
-        assert_eq!(clean_text(&z, 99), "Z\u{0301}\u{0301}a");
-        assert_eq!(clean_text("\u{0301}\u{0301}x", 99), "x");
-        // too long: cut at a character, not inside a joined emoji
-        let long = "é".repeat(500);
-        let c = clean_text(&long, COMMENT_MAX); assert_eq!(c.chars().count(), 256); assert!(c.ends_with('…'));
-        let exact = "é".repeat(256); assert_eq!(clean_text(&exact, COMMENT_MAX), exact);
-        let fam = format!("{}\u{1F468}\u{200D}\u{1F469}", "a".repeat(8));
-        assert_eq!(clean_text(&fam, 10), format!("{}\u{1F468}…", "a".repeat(8)));
-        // other alphabets, right-to-left text and emoji are kept as they are
-        for t in ["こんにちは 世界", "مرحبا بالعالم", "Привет", "🎮🔥 gg", "¯\\_(ツ)_/¯", "★彡 Maxi 彡★"] { assert_eq!(clean_text(t, 99), t); }
-        assert_eq!(clean_text("   \n\t ", 99), "");
-    }
-    // Without a key: the profile's public pages read as the Web API's answers are
-    #[test]
-    fn public_pages() {
-        let friends = "<?xml version=\"1.0\"?><friendsList><steamID64>76561197960287930</steamID64><steamID><![CDATA[Me]]></steamID><friends>\n<friend>76561197960265731</friend>\n<friend>76561197960265738</friend>\n<friend>bad</friend></friends></friendsList>";
-        assert_eq!(public_friends_of(friends).unwrap(), vec!["76561197960265731".to_string(), "76561197960265738".to_string()]);
-        // (a private friends list, an error page, nothing: not a list)
-        assert!(public_friends_of("<response><error>This profile is private.</error></response>").is_none() && public_friends_of("").is_none());
-        assert_eq!(public_friends_of("<friendsList><friends></friends></friendsList>").unwrap().len(), 0);
-        let page = |state: &str, msg: &str, extra: &str| format!("<?xml version=\"1.0\"?><profile><steamID64>76561197960265731</steamID64><steamID><![CDATA[Ann & Co]]></steamID>\
-            <onlineState>{state}</onlineState><stateMessage><![CDATA[{msg}]]></stateMessage><privacyState>public</privacyState><visibilityState>3</visibilityState>\
-            <avatarIcon><![CDATA[https://avatars.steamstatic.com/abc123def.jpg]]></avatarIcon><avatarFull><![CDATA[https://avatars.steamstatic.com/abc123def_full.jpg]]></avatarFull>{extra}\
-            <summary><![CDATA[Hello <b>there</b>]]></summary></profile>");
-        let now = 1_800_000_000;
-        let on = public_profile_of(&page("in-game", "In-Game<br/>Portal 2", "<inGameInfo><gameName><![CDATA[Portal 2]]></gameName><gameLink><![CDATA[x]]></gameLink></inGameInfo>"), now).unwrap();
-        assert_eq!(on["steamid"], "76561197960265731"); assert_eq!(on["personastate"], 1); assert_eq!(on["gameextrainfo"], "Portal 2");
-        assert_eq!(on["avatarhash"], "abc123def"); assert_eq!(on["avatarfull"], "https://avatars.steamstatic.com/abc123def_full.jpg");
-        assert_eq!(on["communityvisibilitystate"], 3); assert_eq!(on["summary"], "Hello there");
-        let online = public_profile_of(&page("online", "Online", ""), now).unwrap();
-        assert_eq!(online["personastate"], 1); assert_eq!(online["gameextrainfo"], ""); assert_eq!(online["lastlogoff"], 0);
-        let off = public_profile_of(&page("offline", "Last Online 3 hrs, 12 mins ago", ""), now).unwrap();
-        assert_eq!(off["personastate"], 0); assert_eq!(off["lastlogoff"], now - (3 * 3600 + 12 * 60));
-        assert_eq!(last_online_secs("Last Online 325 days ago"), Some(325 * 86400));
-        assert_eq!(last_online_secs("Last Online 1 hr, 1 min ago"), Some(3660));
-        assert_eq!(last_online_secs("Offline"), None); assert_eq!(last_online_secs("Online"), None);
-        // (the entry made of it: as one made of the Web API's summary)
-        let d = std::env::temp_dir().join(format!("xmb_sfpub_{}", std::process::id()));
-        let e = entry(&d, &serde_json::Map::new(), &on);
-        assert_eq!(e["id"], "76561197960265731"); assert_eq!(e["name"], "Ann & Co"); assert_eq!(e["state"], 1); assert_eq!(e["game"], "Portal 2");
-        // (a private profile: its name and picture, signed out; not a profile at all: nothing)
-        let private = "<profile><steamID64>76561197960265738</steamID64><steamID><![CDATA[Bob]]></steamID><onlineState>offline</onlineState><stateMessage><![CDATA[Offline]]></stateMessage><privacyState>private</privacyState><avatarFull><![CDATA[https://avatars.steamstatic.com/ff00_full.jpg]]></avatarFull></profile>";
-        let p = public_profile_of(private, now).unwrap();
-        assert_eq!(p["personaname"], "Bob"); assert_eq!(p["communityvisibilitystate"], 1); assert_eq!(p["summary"], "");
-        assert!(public_profile_of("<response><error>The specified profile could not be found.</error></response>", now).is_none());
-        assert!(public_profile_of("", now).is_none() && public_profile_of("<profile><steamID64>", now).is_none());
-        // which friends are read now: the unknown ones first, then the ones read longest ago
-        let ids: Vec<String> = (1..=8).map(|i| format!("{i}")).collect();
-        let mut kept = serde_json::Map::new();
-        for (i, at) in [("1", 50), ("2", 10), ("3", 30)] { kept.insert(i.into(), json!({ "p": {}, "at": at })); }
-        assert_eq!(keyless_pick(&ids, &kept, 3, 2), vec!["4", "5", "6", "2", "3"]);
-        assert_eq!(keyless_pick(&ids[..3].to_vec(), &kept, 3, 2), vec!["2", "3"]);
-        assert!(keyless_pick(&[], &kept, 3, 2).is_empty());
-    }
-    // The kept friends: saved, read back, and read when their files were damaged or deleted meanwhile
-    #[test]
-    fn kept_friends_are_saved_and_read_back() {
-        let d = std::env::temp_dir().join(format!("xmb_sfkept_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        // nothing kept yet
-        assert!(kept_list(&d).is_none());
-        let list = json!({ "me": { "id": "1", "name": "Me", "avatarHash": "aa", "state": 1 },
-            "friends": [{ "id": "2", "name": "Ann", "avatarHash": "bb", "state": 1, "game": "A Game", "lastLogoff": 5 }, { "id": "3", "name": "Bob", "avatarHash": "", "state": 0 }] });
-        write_json(&d.join("list.json"), &list);
-        write_json(&d.join("summaries.json"), &json!({ "2": "Hello there", "1": "Mine" }));
-        fs::write(d.join("2_bb.jpg"), b"pic").unwrap();
-        let v = kept_list(&d).unwrap();
-        assert_eq!(v["friends"].as_array().unwrap().len(), 2);
-        assert_eq!(v["friends"][0]["summary"], "Hello there");
-        assert!(v["friends"][0]["avatar"].as_str().unwrap().ends_with("2_bb.jpg"));
-        assert_eq!(v["me"]["summary"], "Mine");
-        assert_eq!(v["friends"][1]["summary"], "");
-        // a friend's picture deleted meanwhile: the friend stays, without it
-        fs::remove_file(d.join("2_bb.jpg")).unwrap();
-        assert_eq!(kept_list(&d).unwrap()["friends"][0]["avatar"], "");
-        // the descriptions damaged, then deleted: the friends stay, without them
-        fs::write(d.join("summaries.json"), b"{ \"2\": \"Hel").unwrap();
-        assert_eq!(kept_list(&d).unwrap()["friends"][0]["summary"], "");
-        fs::write(d.join("summaries.json"), b"[1, 2]").unwrap();
-        assert_eq!(kept_list(&d).unwrap()["friends"][0]["name"], "Ann");
-        fs::remove_file(d.join("summaries.json")).unwrap();
-        assert_eq!(kept_list(&d).unwrap()["friends"].as_array().unwrap().len(), 2);
-        // the list itself damaged in every way a file can be: read as nothing kept, or as what's left of it
-        for bad in [&b"{ \"me\": { \"id\""[..], b"", b"[1, 2, 3]", b"\"text\"", b"12", b"null", b"{}", b"{ \"me\": 5, \"friends\": 7 }", b"{ \"friends\": [1, \"x\", null, {}] }", &[0xff, 0xfe, 0x00][..]] {
-            fs::write(d.join("list.json"), bad).unwrap();
-            let _ = kept_list(&d);
-        }
-        fs::remove_file(d.join("list.json")).unwrap();
-        assert!(kept_list(&d).is_none());
-        // its whole folder deleted
-        let _ = fs::remove_dir_all(&d);
-        assert!(kept_list(&d).is_none() && sums(&d).is_empty() && pics_of(&d, "2").is_empty());
-    }
-    #[test]
-    fn kept_files_move_with_the_option() {
-        let d = std::env::temp_dir().join(format!("xmb_sfmv_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let (temp, own) = (kept_dir(&d.join("temp"), "u1"), kept_dir(&d.join("app"), "u1"));
-        fs::create_dir_all(&temp).unwrap();
-        fs::write(temp.join("765_aa.jpg"), b"1").unwrap(); fs::write(temp.join("list.json"), b"{}").unwrap();
-        // Save Cache in System Directory turned On: what Temp kept goes to the system's folder
-        move_dir(&temp, &own);
-        assert!(own.join("765_aa.jpg").is_file() && own.join("list.json").is_file() && !temp.exists());
-        // and back again when it's turned Off
-        move_dir(&own, &temp);
-        assert!(temp.join("765_aa.jpg").is_file() && !own.exists());
-        let _ = fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn kept_pictures() {
-        let d = std::env::temp_dir().join(format!("xmb_sf_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        let dir = kept_dir(&d, "user-1"); fs::create_dir_all(&dir).unwrap();
-        assert_eq!(kept_dir(&d, "../x"), d.join("steam_friends").join("x"));
-        assert_eq!(pic_shown(&dir, "765", "aa"), "");
-        fs::write(dir.join("765_aa.jpg"), b"1").unwrap();
-        fs::write(dir.join("7650_aa.jpg"), b"1").unwrap();
-        assert!(pic_shown(&dir, "765", "aa").ends_with("765_aa.jpg"));
-        // a new hash: the one kept before is shown until the new one is there
-        assert!(pic_shown(&dir, "765", "bb").ends_with("765_aa.jpg"));
-        assert_eq!(pics_of(&dir, "765").len(), 1);
-        // (a hash can't name a file somewhere else)
-        assert!(pic_shown(&dir, "765", "../../x").ends_with("765_aa.jpg"));
-        // not friends any more: their pictures deleted
-        prune_pics(&dir, &["765".to_string()].into_iter().collect());
-        assert!(dir.join("765_aa.jpg").exists() && !dir.join("7650_aa.jpg").exists());
-        // the kept list: shown with the pictures and descriptions kept now
-        write_json(&dir.join("summaries.json"), &json!({ "765": "hi" }));
-        write_json(&dir.join("list.json"), &json!({ "me": { "id": "1", "avatarHash": "" }, "friends": [{ "id": "765", "avatarHash": "aa", "avatar": "gone.jpg", "summary": "old" }] }));
-        let v = kept_list(&dir).unwrap();
-        assert!(v["friends"][0]["avatar"].as_str().unwrap().ends_with("765_aa.jpg"));
-        assert_eq!(v["friends"][0]["summary"], "hi");
-        let _ = fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn friends_from_their_page() {
-        let page = r#"<div id="friends_list"><div class="friends_content"><div class="selectable friend_block_v2 persona online " data-steamid="76561198000000011" data-miniprofile="39734283">
-            <a class="selectable_overlay" href="https://steamcommunity.com/profiles/76561198000000011"></a></div><div class="selectable friend_block_v2 persona offline " data-steamid="76561198000000012" data-miniprofile="1"></div>
-            <div class="friend_block_v2" data-steamid="76561198000000011"></div></div></div>"#;
-        assert_eq!(friends_page_ids(page), Some(vec!["76561198000000011".to_string(), "76561198000000012".to_string()]));
-        assert_eq!(friends_page_ids("<html>This profile is private.</html>"), None);
-    }
-    #[test]
-    fn background_colours() {
-        // (GetProfileItemsEquipped: the picture's address; none equipped: ""; not its answer: None)
-        let v = json!({ "response": { "profile_background": { "image_large": "items/1263950/abc.jpg", "movie_webm": "items/1263950/abc.webm" } } });
-        assert_eq!(equipped_bg_of(&v).as_deref(), Some("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1263950/abc.jpg"));
-        assert_eq!(equipped_bg_of(&json!({ "response": { "profile_background": {} } })).as_deref(), Some(""));
-        assert_eq!(equipped_bg_of(&json!({ "error": 1 })), None);
-        // (the profile's own page: its background, an animated one's still, or none)
-        let page = r#"<div class="no_header profile_page has_profile_background " style="background-image: url( 'https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/730/bg.jpg' );">"#;
-        assert_eq!(page_bg_of(page).as_deref(), Some("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/730/bg.jpg"));
-        let anim = r#"<div class="profile_page has_profile_background"><div class="profile_animated_background"><video playsinline autoplay muted loop poster="https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/still.jpg"><source src="x.webm">"#;
-        assert_eq!(page_bg_of(anim).as_deref(), Some("https://cdn.akamai.steamstatic.com/steamcommunity/public/images/items/1/still.jpg"));
-        assert_eq!(page_bg_of(r#"<div class="no_header profile_page private_profile">"#).as_deref(), Some(""));
-        assert_eq!(page_bg_of("<html>Sorry!</html>"), None);
-        // (the largest group of like colours, not the average of them all)
-        let mut px = vec![[20u8, 40, 160]; 60]; px.extend(vec![[250u8, 250, 250]; 30]); px.extend(vec![[200u8, 10, 10]; 10]);
-        assert_eq!(main_color(&px).as_deref(), Some("#1428a0"));
-        assert_eq!(main_color(&[]), None);
-    }
-}
+#[path = "steamfriends_tests.rs"]
+mod tests;

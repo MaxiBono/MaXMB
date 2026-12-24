@@ -21,8 +21,28 @@ use std::path::{Path, PathBuf};
 ///
 /// `icon_cache`: where icons pulled out of shortcuts are kept (a folder that
 /// holds only a shortcut uses the shortcut's icon and name).
-pub fn scan(paths: &[String], icon_cache: Option<&Path>) -> Vec<Game> {
+pub fn scan(paths: &[String], icon_cache: Option<&Path>) -> Vec<Game> { scan_ex(paths, icon_cache, false) }
+
+/// Each game folder as last read (what it held then, see gamesrc::dir_sig, and its game).
+static READ: std::sync::LazyLock<std::sync::Mutex<std::collections::HashMap<String, (u64, Game)>>> = std::sync::LazyLock::new(Default::default);
+
+/// The library read; `only_changed`: a game folder that holds the same as when it was last read
+/// (its files, their sizes and dates) isn't read again: its game as it was then.
+pub fn scan_ex(paths: &[String], icon_cache: Option<&Path>, only_changed: bool) -> Vec<Game> {
     let mut games = Vec::new();
+    let old = if only_changed { std::mem::take(&mut *READ.lock().unwrap_or_else(|e| e.into_inner())) } else { Default::default() };
+    let mut now: std::collections::HashMap<String, (u64, Game)> = std::collections::HashMap::new();
+    let mut one = |p: &Path, album: Option<String>, games: &mut Vec<Game>| {
+        let k = p.display().to_string();
+        if let Some((sig, g)) = old.get(&k) {
+            if *sig == crate::gamesrc::dir_sig(p) && g.album == album { games.push(g.clone()); now.insert(k, (*sig, g.clone())); return; }
+        }
+        if let Some(game) = parse_game(p, album, icon_cache) {
+            // (what it holds after it was read: reading it may have written its game.json)
+            now.insert(k, (crate::gamesrc::dir_sig(p), game.clone()));
+            games.push(game);
+        }
+    };
     for base in paths {
         let read = match fs::read_dir(base) {
             Ok(r) => r,
@@ -32,19 +52,18 @@ pub fn scan(paths: &[String], icon_cache: Option<&Path>) -> Vec<Game> {
             let p = entry.path();
             if !p.is_dir() { continue; }
             if is_game_dir(&p) {
-                if let Some(game) = parse_game(&p, None, icon_cache) { games.push(game); }
+                one(&p, None, &mut games);
             } else if let Ok(inner) = fs::read_dir(&p) {
                 // an album: a folder of game folders
                 let album = p.file_name().map(|n| n.to_string_lossy().to_string());
                 for e in inner.flatten() {
                     let gp = e.path();
-                    if gp.is_dir() && is_game_dir(&gp) {
-                        if let Some(game) = parse_game(&gp, album.clone(), icon_cache) { games.push(game); }
-                    }
+                    if gp.is_dir() && is_game_dir(&gp) { one(&gp, album.clone(), &mut games); }
                 }
             }
         }
     }
+    *READ.lock().unwrap_or_else(|e| e.into_inner()) = now;
     resolve_disc(&mut games);
     let keys: Vec<(String, u128, String)> = games.iter()
         .map(|g| (g.title.trim().to_lowercase(), crate::copies::born(Path::new(&g.folder)), g.folder.clone())).collect();
@@ -185,7 +204,8 @@ pub(crate) fn parse_game(dir: &Path, album: Option<String>, icon_cache: Option<&
     // (not a PS3 game's: its shortcut points at RPCS3, while its source folder is
     // the game's own, set when it was recognized: game art and preview are
     // read from there)
-    let ps3_game = m.contains_key("ps3Lnk") || m.contains_key("ps3Key");
+    // (nor a PS1 / PS2 / PSP game's: its shortcut points at its emulator, and its source folder is its game's)
+    let ps3_game = m.contains_key("ps3Lnk") || m.contains_key("ps3Key") || m.contains_key("emuGame");
     if let Some(src) = source_dir(dir, &launch, shortcut.as_deref()).filter(|_| !ps3_game) {
         let is_lnk = launch.to_lowercase().ends_with(".lnk") || shortcut.is_some();
         let now = m.get("sourceDir").and_then(|v| v.as_str()).map(str::to_string);
@@ -205,7 +225,10 @@ pub(crate) fn parse_game(dir: &Path, album: Option<String>, icon_cache: Option<&
 
     // no icon file: the .exe's / shortcut's own icon (a game started through
     // its store's link: its own program's, from where it was found)
+    // (not a PS1 / PS2 / PSP game's: its shortcut's picture is its emulator's)
+    let emu_game = m.contains_key("emuGame");
     let own_icon = || -> Option<String> {
+        if emu_game { return None; }
         let cache = icon_cache?;
         let target = launch_path(dir, &launch).or_else(|| shortcut.as_ref().map(|s| dir.join(s)))
             .or_else(|| Some(gs("sourceExe")).filter(|s| !s.is_empty()).map(PathBuf::from).filter(|p| p.is_file()))?;
@@ -242,6 +265,7 @@ pub(crate) fn parse_game(dir: &Path, album: Option<String>, icon_cache: Option<&
         options_band: m.get("optionsBand").and_then(|v| v.as_bool()),
         hide_title: m.get("hideTitleOnBackground").and_then(|v| v.as_bool()),
         trophies: m.get("trophies").and_then(|v| v.as_bool()),
+        trophy_title: gs("trophyTitle"),
         launch,
         args,
         icon,

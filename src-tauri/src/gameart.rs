@@ -64,6 +64,8 @@ pub fn steam_standin(root: &Path, done: &Path, folder: &Path, appid: &str) -> bo
     // were looked for before there were banners)
     let banner = banner_due(folder);
     if pics_done && !banner { return false; }
+    let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let _ctx = crate::net::context(&format!("Steam pictures for {name} (app {appid})"));
     let mut kinds: Vec<(&str, &str)> = Vec::new();
     if !pics_done { kinds.extend([("icon", "logo.png"), ("background", "library_hero.jpg")]); }
     if banner { kinds.push(("trophy", STEAM_BANNER)); }
@@ -100,7 +102,6 @@ pub fn steam_standin(root: &Path, done: &Path, folder: &Path, appid: &str) -> bo
         if kind == "trophy" && got.is_some() { banner_looked(folder); }
         let _ = fs::remove_file(&tmp);
     }
-    let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
     crate::log::line("INFO", "gameart", &format!("Steam pictures for {name} (app {appid}): {}", said.join(", ")));
     // (Steam not answering: tried again the next time the game is recognized)
     if added || (answered && crate::net::online()) {
@@ -148,7 +149,7 @@ pub fn steam_art_wanted(d: &Path, again: bool, done: &std::collections::HashSet<
     new.contains(d) || art_source(d, "icon").is_none() || art_source(d, "background").is_none() || banner_due(d)
 }
 // ---- Steam Game Art Scraping and Game Art Database Scraping: a game unchanged since its art and details were last looked up
-// online isn't looked up again (content\data\game_lookups.json). What tells a change: its
+// online isn't looked up again (content\Data\game_lookups.json). What tells a change: its
 // game.json (what it holds), every file in its folder (name, size, date: a picture put in,
 // changed or removed, its shortcut), and the program it starts (size, date: the game updated).
 // The game databases are also asked again when the ones set up change (a key added).
@@ -493,23 +494,46 @@ fn curl() -> Command {
 }
 fn get(url: &str, headers: &[String]) -> Option<serde_json::Value> {
     let mut c = curl();
-    c.args(["--max-time", "25"]);
+    c.args(["--max-time", "25", "-w", "\n%{http_code}"]);
     for h in headers { c.args(["-H", h]); }
-    let out = c.arg(url).output().ok()?;
-    if !out.status.success() { return None; }
-    serde_json::from_slice(&out.stdout).ok()
+    let t0 = std::time::Instant::now();
+    let res = c.arg(url).output();
+    let trouble = crate::net::curl_trouble(&res);
+    let out = res.ok();
+    // (in the log: what was asked and what was answered -- a failed one with what it was for, what
+    // curl said and how long it took)
+    let mut body = out.as_ref().map(|o| o.stdout.clone()).unwrap_or_default();
+    let cut = body.iter().rposition(|b| *b == b'\n');
+    let status = cut.and_then(|c| String::from_utf8_lossy(&body[c + 1..]).trim().parse::<u16>().ok()).unwrap_or(0);
+    if let Some(c) = cut { body.truncate(c); }
+    crate::net::noted_with(url, status, trouble.as_deref(), Some(t0.elapsed()));
+    if !out?.status.success() { return None; }
+    serde_json::from_slice(&body).ok()
 }
 fn download(url: &str, to: &Path, headers: &[String]) -> bool {
     let mut c = curl();
-    c.args(["--max-time", "180", "--max-filesize", "200000000", "-o"]).arg(to);
+    c.args(["--max-time", "180", "--max-filesize", "200000000", "-w", "%{http_code}", "-o"]).arg(to);
     for h in headers { c.args(["-H", h]); }
-    matches!(c.arg(url).status(), Ok(s) if s.success()) && fs::metadata(to).map(|m| m.len() > 0).unwrap_or(false)
+    let t0 = std::time::Instant::now();
+    let out = c.arg(url).output();
+    crate::net::noted_with(url, out.as_ref().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().ok()).unwrap_or(0),
+        crate::net::curl_trouble(&out).as_deref(), Some(t0.elapsed()));
+    matches!(out, Ok(o) if o.status.success()) && fs::metadata(to).map(|m| m.len() > 0).unwrap_or(false)
 }
 /// Is the internet there? (one quick request)
 pub fn online() -> bool {
     let mut c = curl();
-    c.args(["--max-time", "6", "-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" }).arg("https://www.steamgriddb.com/");
-    matches!(c.status(), Ok(s) if s.success())
+    c.args(["--max-time", "6", "-w", "%{http_code}", "-o"]).arg(if cfg!(windows) { "NUL" } else { "/dev/null" }).arg("https://www.steamgriddb.com/");
+    let t0 = std::time::Instant::now();
+    let out = c.stdin(std::process::Stdio::null()).output();
+    let ok = matches!(&out, Ok(o) if o.status.success());
+    // (not there: in the log with what curl said, so "No internet connection." can be told apart
+    // from a site or a program refusing)
+    if !ok {
+        let status = out.as_ref().ok().and_then(|o| String::from_utf8_lossy(&o.stdout).trim().parse::<u16>().ok()).unwrap_or(0);
+        crate::net::noted_with("https://www.steamgriddb.com/", status, crate::net::curl_trouble(&out).as_deref(), Some(t0.elapsed()));
+    }
+    ok
 }
 fn enc(s: &str) -> String {
     s.bytes().map(|b| match b {
@@ -661,7 +685,11 @@ fn rawg(term: &str, key: &str, f: &mut Found) {
 fn probe_size(url: &str) -> Option<(u64, u64)> {
     let mut c = curl();
     c.args(["--max-time", "20", "-r", "0-262143"]);
-    let out = c.arg(url).output().ok()?;
+    let t0 = std::time::Instant::now();
+    let res = c.arg(url).output();
+    // (failed: in the log with what curl said)
+    if let Some(t) = crate::net::curl_trouble(&res) { crate::net::noted_with(url, 0, Some(&t), Some(t0.elapsed())); }
+    let out = res.ok()?;
     let sz = imagesize::blob_size(&out.stdout).ok()?;
     Some((sz.width as u64, sz.height as u64))
 }
@@ -708,25 +736,60 @@ pub fn console_for(platforms: &[String]) -> Option<String> {
     // a console that isn't in the app's list: its own name (a custom console)
     all.first().map(|c| c.to_string()).or_else(|| platforms.iter().map(|p| p.trim()).find(|p| !p.is_empty()).map(str::to_string))
 }
-/// Look the game up (`term`: its cleaned-up name) and put what was found in
-/// its folder. `replace`: also replace the art it already has.
-/// `screen`: the shape (width / height) of the app's picture, which the
-/// background is made to fit.
-pub fn scrape(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, replace: bool, screen: f64) -> ScrapeResult {
-    scrape_with(folder, term, s, ffmpeg, replace, screen, false)
+/// The names a game's art is looked up by: the title its trophy list was changed to (Game Settings
+/// > Change Trophy List, game.json "trophyTitle") first, then its own title.
+pub fn art_names(folder: &Path, title: &str) -> Vec<String> {
+    let meta: serde_json::Value = fs::read_to_string(crate::library::meta_path(folder)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let mut out: Vec<String> = meta["trophyTitle"].as_str().map(str::trim).filter(|t| !t.is_empty()).map(str::to_string).into_iter().collect();
+    if !title.trim().is_empty() && !out.iter().any(|t| t.eq_ignore_ascii_case(title.trim())) { out.push(title.trim().to_string()); }
+    out
+}
+/// Look the game up by each of its names (art_names) until one finds something, and put what was
+/// found in its folder. `replace`: also replace the art it already has (`renamed`: only what the
+/// databases put in, as after a rename). `screen`: the shape (width / height) of the app's
+/// picture, which the background is made to fit. Found by the
+/// trophy list's title, the game keeps its own name and console (they're its title's, not that one's).
+pub fn scrape_named(folder: &Path, title: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, replace: bool, screen: f64, renamed: bool) -> ScrapeResult {
+    let mut names = art_names(folder, title);
+    // (no name at all: told so, as before)
+    if names.is_empty() { names.push(title.to_string()); }
+    let mut res = ScrapeResult::default();
+    for (i, n) in names.iter().enumerate() {
+        let other = !n.eq_ignore_ascii_case(title.trim());
+        res = scrape_with(folder, n, s, ffmpeg, replace, screen, renamed, other);
+        if res.message != "Nothing was found for this game." { break; }
+        if i + 1 < names.len() { crate::log::line("INFO", "gameart", &format!("nothing found as \"{n}\" (the title its trophy list was changed to): looked up by its own title")); }
+    }
+    res
 }
 /// The game renamed by hand: looked up again under its new name. What the databases find
 /// replaces what they (or nothing but the program's own icon) had given it; art chosen by
 /// hand and a PS3 game's own stay, the name just typed stays, and with nothing found the
 /// game keeps everything it had.
+#[cfg(test)]
 pub fn scrape_renamed(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, screen: f64) -> ScrapeResult {
-    scrape_with(folder, term, s, ffmpeg, false, screen, true)
+    scrape_with(folder, term, s, ffmpeg, false, screen, true, false)
 }
 /// Whether a kind of art may be replaced after a rename: none yet, the program's own icon or the databases'.
 pub fn renamed_may_replace(folder: &Path, kind: &str) -> bool {
     match art_source(folder, kind) { None => true, Some(cur) => src_rank(&cur) <= src_rank(SRC_DB) }
 }
-fn scrape_with(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, replace: bool, screen: f64, renamed: bool) -> ScrapeResult {
+#[allow(clippy::too_many_arguments)]
+fn scrape_with(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, replace: bool, screen: f64, renamed: bool, keep_name: bool) -> ScrapeResult {
+    let name = folder.file_name().map(|n| n.to_string_lossy().to_string()).unwrap_or_default();
+    let _ctx = crate::net::context(&format!("game art: {name}"));
+    let res = scrape_with_(folder, term, s, ffmpeg, replace, screen, renamed, keep_name);
+    // (in the log: each game's art, what was put in, and why not)
+    let what = |on: bool, k: &str| if on { format!("{k} put in") } else if !art_source(folder, k).map(|_| true).unwrap_or(false) { format!("{k}: none found") } else { format!("{k} kept ({})", art_source(folder, k).unwrap_or_default()) };
+    crate::log::line("INFO", "gameart", &format!("game art databases for {name} (looked up as \"{}\"{}): {}{}{}", crate::gamesrc::clean_title(term),
+        [(!s.sgdb_key.trim().is_empty(), "SteamGridDB"), (!s.tgdb_key.trim().is_empty(), "TheGamesDB"), (!s.rawg_key.trim().is_empty(), "RAWG")].iter().filter(|(on, _)| *on).map(|(_, n)| format!(", {n}")).collect::<String>(),
+        [what(res.icon, "icon"), what(res.background, "background"), what(res.preview, "video")].join(", "),
+        res.name.as_ref().map(|n| format!(", named \"{n}\"")).unwrap_or_default(),
+        if res.message.is_empty() { String::new() } else { format!(" -- {}", res.message) }));
+    res
+}
+#[allow(clippy::too_many_arguments)]
+fn scrape_with_(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Path>, replace: bool, screen: f64, renamed: bool, keep_name: bool) -> ScrapeResult {
     let mut res = ScrapeResult::default();
     let term = crate::gamesrc::clean_title(term);
     if term.trim().is_empty() { res.message = "No name to look for.".into(); return res; }
@@ -839,13 +902,14 @@ fn scrape_with(folder: &Path, term: &str, s: &ScrapeSettings, ffmpeg: Option<&Pa
     }
     let _ = fs::remove_dir_all(&tmpdir);
     let mut patch: Vec<(&str, serde_json::Value)> = Vec::new();
-    // (renamed by hand: the name typed stays, and so does its console)
-    if let Some(n) = f.name.as_ref().filter(|n| !renamed && !n.trim().is_empty()) {
+    // (renamed by hand: the name typed stays, and so does its console; looked up by the title its
+    // trophy list was changed to: its own name and console stay)
+    if let Some(n) = f.name.as_ref().filter(|n| !renamed && !keep_name && !n.trim().is_empty()) {
         patch.push(("title", serde_json::Value::String(n.trim().to_string())));
         res.name = Some(n.trim().to_string());
     }
     // the console it belongs to (a PS3 game found by itself stays PS3)
-    if let Some(c) = console_for(&f.platforms).filter(|_| !renamed && (replace || !ps3_game)) {
+    if let Some(c) = console_for(&f.platforms).filter(|_| !renamed && !keep_name && (replace || !ps3_game)) {
         patch.push(("console", serde_json::Value::String(c.clone())));
         res.console = Some(c);
     }
@@ -895,100 +959,8 @@ fn ffmpeg_run(ff: &Path, input: &Path, out: &Path, args: &[&str]) -> bool {
 }
 
 #[cfg(test)]
-mod tests {
-    use super::*;
-    #[test]
-    fn closest_name_wins() {
-        assert!(likeness("Hollow Knight", "Hollow Knight") > 0.99);
-        assert!(likeness("hollow_knight", "Hollow Knight") > 0.99);
-        assert!(likeness("Hollow Knight", "Hollow Knight: Silksong") > likeness("Hollow Knight", "Knight Squad"));
-        assert!(likeness("Portal 2", "Portal") < likeness("Portal 2", "Portal 2"));
-        assert_eq!(url_ext("https://x/y/abc.WEBM?x=1"), "webm");
-    }
-    #[test]
-    fn first_in_shape_then_first() {
-        let l = vec![Cand::new("a", 1920, 620), Cand::new("b", 1280, 720), Cand::new("c", 3840, 2160), Cand::new("d", 4000, 1300)];
-        let f169 = |r: f64| fits(r, &[R169]);
-        // the first one in the right shape (not the biggest)
-        let (c, zoom) = choose(&l, &f169).unwrap();
-        assert_eq!((c.url.as_str(), zoom), ("b", false));
-        let (c, zoom) = choose(&l[..1], &f169).unwrap();
-        assert_eq!((c.url.as_str(), zoom), ("a", true));
-        let icons = vec![Cand::logo("wide", 1200, 300), Cand::logo("sq", 512, 512)];
-        assert_eq!(choose(&icons, &icon_fits).unwrap().0.url, "sq");
-        assert!(choose(&icons[..1], &icon_fits).unwrap().1);
-        assert_eq!(console_for(&["Atari 2600".into()]).as_deref(), Some("Atari 2600"));
-        assert_eq!(console_for(&["PlayStation 4".into(), "PC".into()]).as_deref(), Some("PC"));
-        assert_eq!(console_for(&["PlayStation 4".into()]).as_deref(), Some("PS4"));
-    }
-    #[test]
-    fn trophy_banner_looked_for_once() {
-        let d = std::env::temp_dir().join(format!("xmb-banner-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("game.json"), "{\"title\":\"G\"}").unwrap();
-        // none yet: Steam's looked for; once Steam answered, not again
-        assert!(banner_due(&d));
-        banner_looked(&d);
-        assert!(!banner_due(&d));
-        // (Steam Game Art Scraping: one Steam had none of before, looked for again)
-        assert!(banner_due_with(&d, true));
-        // one dropped in (trophy.*): yours, never looked for, never replaced
-        let e = d.join("e"); fs::create_dir_all(&e).unwrap(); fs::write(e.join("game.json"), "{}").unwrap();
-        fs::write(e.join("Trophy.PNG"), b"x").unwrap();
-        assert!(!banner_due(&e) && !may_replace(&e, "trophy", SRC_STEAM));
-        // chosen in Game Information, then removed: by itself, stays removed
-        let src = d.join("pic.jpg"); fs::write(&src, b"y").unwrap();
-        let f = d.join("f"); fs::create_dir_all(&f).unwrap(); fs::write(f.join("game.json"), "{}").unwrap();
-        set_media(&f, "trophy", Some(&src)).unwrap(); mark_source(&f, "trophy", SRC_USER);
-        assert!(f.join("trophy.jpg").is_file() && !banner_due(&f));
-        set_media(&f, "trophy", None).unwrap();
-        assert!(!f.join("trophy.jpg").exists() && !banner_due(&f));
-        // (Steam Game Art Scraping: one you removed is looked for again, as an icon or background is)
-        assert!(banner_due_with(&f, true) && may_fill_with(&f, "trophy", SRC_STEAM, true));
-        assert!(!may_fill_with(&f, "trophy", SRC_STEAM, false));
-        // a PS3 game: its own ICON0 stays its picture there
-        let g = d.join("g"); fs::create_dir_all(&g).unwrap(); fs::write(g.join("game.json"), "{\"titleId\":\"BLUS30001\"}").unwrap();
-        assert!(!banner_due(&g));
-        let _ = fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn art_sources_rank() {
-        let d = std::env::temp_dir().join(format!("xmb-artsrc-{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("game.json"), "{\"title\":\"G\"}").unwrap();
-        // nothing yet: anything goes
-        assert!(may_replace(&d, "icon", SRC_LOCAL));
-        // an older icon file: the program's own; the databases may replace it
-        fs::write(d.join("icon.png"), b"x").unwrap();
-        assert!(may_replace(&d, "icon", SRC_DB));
-        mark_source(&d, "icon", SRC_DB);
-        assert!(!may_replace(&d, "icon", SRC_DB) && may_replace(&d, "icon", SRC_PS3));
-        mark_source(&d, "icon", SRC_PS3);
-        assert!(!may_replace(&d, "icon", SRC_DB) && may_replace(&d, "icon", SRC_USER));
-        // removed by you: stays removed
-        mark_source(&d, "background", SRC_USER);
-        assert!(!may_replace(&d, "background", SRC_PS3));
-        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(d.join("game.json")).unwrap()).unwrap();
-        assert_eq!(v["title"], "G");
-        let _ = fs::remove_dir_all(&d);
-    }
-    #[test]
-    fn media_is_replaced_and_kept() {
-        let d = std::env::temp_dir().join(format!("xmb_gameart_{}", std::process::id()));
-        let _ = fs::remove_dir_all(&d);
-        fs::create_dir_all(&d).unwrap();
-        fs::write(d.join("icon.png"), b"old").unwrap();
-        let src = d.join("new.jpg"); fs::write(&src, b"new").unwrap();
-        set_media(&d, "icon", Some(&src)).unwrap();
-        assert!(d.join("icon.jpg").exists() && !d.join("icon.png").exists());
-        assert!(!d.join("unused").exists());
-        assert!(set_media(&d, "background", Some(&d.join("icon.jpg"))).is_ok());
-        set_media(&d, "icon", None).unwrap();
-        assert!(current(&d, "icon").is_empty());
-        assert!(set_media(&d, "music", Some(&src)).is_err());
-        let _ = fs::remove_dir_all(&d);
-    }
-}
+#[path = "gameart_tests.rs"]
+mod tests;
 
 #[cfg(test)]
 mod home_tests {
@@ -1079,5 +1051,22 @@ mod home_tests {
         fs::write(done_steam.join("trophy.jpg"), b"x").unwrap();
         assert!(!steam_art_wanted(&done_steam, true, &none, &new), "a banner there: not looked for");
         let _ = fs::remove_dir_all(&root); let _ = fs::remove_dir_all(&out);
+    }
+
+    #[test]
+    fn art_looked_up_by_the_trophy_lists_title_first() {
+        let d = std::env::temp_dir().join(format!("xmb_artnames_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
+        fs::write(d.join("game.json"), r#"{"title":"My Name"}"#).unwrap();
+        assert_eq!(art_names(&d, "My Name"), vec!["My Name".to_string()]);
+        fs::write(d.join("game.json"), r#"{"title":"My Name","trophyTitle":"Celeste"}"#).unwrap();
+        assert_eq!(art_names(&d, "My Name"), vec!["Celeste".to_string(), "My Name".to_string()]);
+        // (the same name once)
+        fs::write(d.join("game.json"), r#"{"title":"celeste","trophyTitle":"Celeste"}"#).unwrap();
+        assert_eq!(art_names(&d, "celeste"), vec!["Celeste".to_string()]);
+        // (no name at all: nothing asked, told so)
+        fs::write(d.join("game.json"), r#"{"title":""}"#).unwrap();
+        assert_eq!(scrape_named(&d, "", &Default::default(), None, false, 16.0 / 9.0, false).message, "No name to look for.");
+        let _ = fs::remove_dir_all(&d);
     }
 }

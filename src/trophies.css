@@ -74,6 +74,10 @@
   padding: calc(13.5 * var(--tu)) calc(28 * var(--tu)) calc(13.5 * var(--tu)) calc(108 * var(--tu)); }
 .tpop-ntc { position: absolute; left: calc(12.5 * var(--tu)); top: calc(11.5 * var(--tu));
   width: calc(79 * var(--tu)); height: calc(79 * var(--tu)); }
+/* the Internet Browser (prototype S2): LibreWolf's page is a window of its own over the system, to
+   78.4vw (xmb-browser.js _browserScreenRect), so a notice keeps right of it and clear of it: as wide
+   as that room, 16 px from the screen's edge, its text wrapping */
+body.browser-open .tpop.tpop-plain { min-width: 0; right: 0.83vw; width: 20.06vw; }
 .tpop-text.tpop-one { margin-left: 0; white-space: normal; line-height: calc(27 * var(--tu) * var(--pop-scale, 1));
   max-width: calc(440 * var(--tu) * var(--pop-scale, 1)); overflow-wrap: anywhere; }
 /* a PS3 theme's notification picture (as before) */
@@ -107,8 +111,8 @@
    77 px not), the grade before the title at 787 px, the title at 822 px ---- */
 .item .art-frame.troph-art, .item.sel .art-frame.troph-art, .item.item-anchor .art-frame.troph-art,
 .item .art-frame.troph-art.ar-fit, .item.sel .art-frame.troph-art.ar-fit {
-  aspect-ratio: 1; width: calc(77 * var(--tu)); left: calc(58 * var(--tx)); background: none; overflow: visible; }
-.item.sel .art-frame.troph-art, .item.sel .art-frame.troph-art.ar-fit { width: calc(157 * var(--tu)); }
+  --far: 1; --fw: calc(77 * var(--tu)); left: round(nearest, calc(58 * var(--tx)), var(--px1)); background: none; overflow: visible; }
+.item.sel .art-frame.troph-art, .item.sel .art-frame.troph-art.ar-fit { --fw: calc(157 * var(--tu)); }
 .art-frame.troph-art .art-img { object-fit: contain; }
 /* an add-on's (DLC) trophy not won yet: the add-on mark over its picture's top left corner
    (capture 324F40F6, on its 71 and 143 px tiles: a circle 32% of the picture across, starting
@@ -136,14 +140,14 @@
 /* (a game's trophies: no slide of their own -- the list's is theirs, xmb.js _smoothXY, in whole
    pixels --, so no bounce past their place and back whenever they're placed again) */
 .item.item-trophy { transition: opacity 0.28s ease, translate 0.2s ease; }
-.item.item-trophy.sel { width: calc(157 * var(--tu)); height: calc(157 * var(--tu));
-  /* (centred on its place the row would sit half a pixel down -- 157 / 2 --: the last of its slide
-     into place then crossed a pixel's middle, and its title, description and date moved together
-     by a pixel just as it settled; half a pixel lower, it ends on a whole one) */
-  transform: translate(-50%, calc(-50% + 0.5px)); }
+/* (an even number of the screen's pixels across and down, as its picture's (styles.css --px2): centred
+   on its place, a whole pixel, the row and its picture sit on whole pixels -- 157 px, odd, put them half
+   a pixel off: moved half a pixel down for the title, the picture drawn between two pixels while it
+   grew, then on one as it stopped, a pixel to the side --) */
+.item.item-trophy.sel { width: round(nearest, calc(157 * var(--tu)), var(--px2)); height: round(nearest, calc(157 * var(--tu)), var(--px2)); }
 /* (the same for the chosen game: its picture grows to its own shape, always as tall, inside a row
    of the widest one's size) */
-.item.item-tgame.sel { width: 16.56vw; height: 9.315vw; }
+.item.item-tgame.sel { width: round(nearest, 16.56vw, var(--px2)); height: round(nearest, 9.315vw, var(--px2)); }
 .item.item-trophy .item-label { margin-left: calc(162 * var(--tx)); display: grid; grid-template-columns: auto auto;
   column-gap: calc(10 * var(--tx)); align-items: start; }
 .item.item-trophy .item-label .il-body { grid-column: 2; }

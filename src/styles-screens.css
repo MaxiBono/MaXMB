@@ -201,6 +201,10 @@ body.psn-loading #infobox { visibility: visible !important; z-index: 72; }
 .ic-row { position: absolute; left: 0; width: 0; height: 0; cursor: pointer; z-index: 1;
   transition: top 0.28s cubic-bezier(.34,1.08,.42,1); }
 .ic-row.noanim, .ic-row.noanim * { transition: none !important; }
+/* (moved with Up / Down: frame by frame, as the XMB's lists, usermenus.js IconChooser._move; their
+   size eases as theirs do, styles-grids.css .item-col.smooth) */
+.ic-col.smooth .ic-row { transition: none; }
+.ic-col.smooth .ic-th { transition-duration: .45s; transition-timing-function: cubic-bezier(.16,1,.3,1); }
 .ic-th { position: absolute; left: 0; top: 0; transform: translate(-50%, -50%); width: 5.2vw; height: 5.8vh;
   display: flex; align-items: center; justify-content: center;
   transition: width 0.28s cubic-bezier(.34,1.08,.42,1), height 0.28s cubic-bezier(.34,1.08,.42,1); }
@@ -211,6 +215,12 @@ body.psn-loading #infobox { visibility: visible !important; z-index: 72; }
 .ic-th .ic-img { width: 100%; height: 100%; object-fit: contain; display: block; }
 /* a photo: as big as it fits, in its own shape, so its frame sits on its edges */
 .ic-th .ic-img.ic-pic { width: auto; height: auto; max-width: 100%; max-height: 100%; }
+/* a photo still loading: the loading icon (the Photo section's icon in its middle), as the Photo column's */
+.ic-th.art-loading > .ic-img { opacity: 0; }
+.ic-th > .art-spin { height: 4.45vh; max-width: none; }
+.ic-row.cur .ic-th > .art-spin { height: 7.2vh; }
+.ic-th > .art-flat { height: 4.15vh; }
+.ic-row.cur .ic-th > .art-flat { height: 7.75vh; }
 .ic-col.onlist .ic-row.cur .ic-img.ic-pic { outline: 0.24vh solid rgba(255,255,255,0.95); animation: icFrameO 2.4s ease-in-out infinite; }
 @keyframes icFrameO {
   0%, 88%, 100% { outline-color: rgba(255,255,255,0); box-shadow: 0 0 1vh rgba(255,255,255,0); }

@@ -30,8 +30,12 @@ let padKeys = [];                 // keys that are controller buttons while brow
 let lastFs = false;               // the window in LibreWolf's own full screen (F11, a video's full screen button)               // the key (KeyboardEvent.code) for the next tab
 const handled = new Set();
 
+// the session's secret (from the start page's address): every request to the app carries it -- nothing
+// else on the computer can read what's typed or act as this helper
+let token = "";
+function api(path) { return API + path + (path.indexOf("?") >= 0 ? "&" : "?") + "t=" + encodeURIComponent(token); }
 function post(path, body) {
-  return fetch(API + path, {
+  return fetch(api(path), {
     method: "POST",
     headers: { "Content-Type": "application/json" },
     body: JSON.stringify(body || {}),
@@ -138,7 +142,7 @@ async function handleBoot(tab) {
   try {
     const t = new URL(tab.url).searchParams.get("t") || "";
     const r = await fetch(API + "/xmb/job?t=" + encodeURIComponent(t), { cache: "no-store" });
-    if (r.ok) job = await r.json();
+    if (r.ok) { job = await r.json(); token = t; }
   } catch (e) {}
   if (!job) return; // a stale bootstrap tab the app is no longer waiting for
   if (typeof job.tabKey === "string") tabKey = job.tabKey;
@@ -247,7 +251,9 @@ async function poll() {
   if (polling) return;
   polling = true;
   try {
-    const r = await fetch(API + "/xmb/poll", { cache: "no-store" });
+    const r = await fetch(api("/xmb/poll"), { cache: "no-store" });
+    // (refused: not the app's session any more -- closed, or a new one with its own secret --: as closed)
+    if (r.status === 403) { pollFails = 0; if (xmbWindowId == null) stopPolling(); return; }
     const d = await r.json();
     pollFails = 0;
     const pk = Array.isArray(d.padKeys) ? d.padKeys : padKeys;

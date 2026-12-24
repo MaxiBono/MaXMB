@@ -4,6 +4,10 @@
 // changes), then the date and time (same size) and the analog clock.
 
 import { avatarSrc } from "./ui.js";
+import { infoIconHTML, themePicHTML, iconSolid } from "./xmb-shared.js";
+
+// the friends icon by the count when no theme has its own (ib_friends.png): the system's grey square
+const FRIENDS_PIC = "./assets/icons/avatars/stock/square_grey.png";
 
 export class InfoBox {
   constructor(el) {
@@ -24,10 +28,10 @@ export class InfoBox {
     this.el.innerHTML = `
       <div class="ib-box">
         <div class="ib-profile">
-          <img class="ib-plus" src="./assets/icons/system/ps_plus.png" alt="">
+          ${this._iconHTML("plus")}
           <img class="ib-avatar" alt="">
-          <span class="ib-friends"><span class="ib-dot"></span><span class="ib-count">0</span></span>
-          <img class="ib-mail" src="./assets/icons/theme/icon_mbox.png" alt="">
+          <span class="ib-friends">${this._iconHTML("dot")}<span class="ib-count">0</span></span>
+          ${this._iconHTML("mail")}
         </div>
         <span class="ib-dt"><span class="ib-date"></span><span class="ib-time"></span></span>
         <svg class="ib-clock" viewBox="0 0 40 40" width="26" height="26">
@@ -53,6 +57,32 @@ export class InfoBox {
       plus: this.el.querySelector(".ib-plus"),
       mail: this.el.querySelector(".ib-mail"),
     };
+    this._render();
+  }
+  // The PlayStation®Plus mark, the friends icon and the message icon, drawn as the menu's icons
+  // are: the friends and message icons in the Icon Color and Icon Style (and Icon Transparency), a
+  // theme's own picture for them with Theme Icons for Info Box on (xmb-shared.js infoIconHTML);
+  // PlayStation®Plus in its own colours, glowing with
+  // the Glow styles (xmb-iconstyle.js shades them with the menu's, _iconQ). Drawn again when the
+  // themes or those settings change (refreshIcons, xmb-themes.js _applyThemes).
+  _iconHTML(which) {
+    if (which === "plus") return infoIconHTML("ps_plus.png", "ib-plus");
+    if (which === "mail") return infoIconHTML("icon_mbox.png", "ib-mail");
+    return infoIconHTML("ib_friends.png", "ib-dot",
+      themePicHTML({ url: FRIENDS_PIC, key: "ib", file: "ib_friends.png", opts: { iconColor: this._colorOn !== false, iconStyle: true, iconAlpha: !iconSolid() } }, "ib_friends.png", "ib-dot"));
+  }
+  // o.colorOn: Icons > Icon Color (Off: the friends icon in its own colours, as a theme's are)
+  refreshIcons(o = {}) {
+    if ("colorOn" in o) this._colorOn = o.colorOn !== false;
+    const put = (which, sel) => {
+      const el = this.el.querySelector(sel), html = this._iconHTML(which);
+      if (!el || (this._icHtml ||= {})[which] === html) return;
+      this._icHtml[which] = html;
+      const tp = document.createElement("template"); tp.innerHTML = html.trim();
+      el.replaceWith(tp.content.firstChild);
+    };
+    put("plus", ".ib-plus"); put("dot", ".ib-dot"); put("mail", ".ib-mail");
+    this.$.plus = this.el.querySelector(".ib-plus"); this.$.mail = this.el.querySelector(".ib-mail");
     this._render();
   }
   _render() {

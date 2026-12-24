@@ -339,27 +339,27 @@ fn picture_copies_follow_their_pictures() {
     assert!(ff(&["-f", "lavfi", "-i", "testsrc2=size=1600x1200", "-frames:v", "1", &s(&d.join("b.jpg"))]));
     let dirs = crate::thumbs::Dirs { temp: d.join("t"), app: d.join("a") };
     let count = || fs::read_dir(&dirs.temp).map(|r| r.flatten().filter(|e| e.file_name() != "index.tsv").count()).unwrap_or(0);
-    assert!(crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None).is_some() && crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None).is_some());
+    assert!(crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None, None).is_some() && crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None, None).is_some());
     assert_eq!(count(), 2);
     // the cache folder deleted while running: made again when asked
     fs::remove_dir_all(&dirs.temp).unwrap();
-    assert!(crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None).is_some());
-    assert!(crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None).is_some());
+    assert!(crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None, None).is_some());
+    assert!(crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None, None).is_some());
     // a picture deleted outside the System: no copy given, and its old copy goes at the next start
     fs::remove_file(d.join("b.jpg")).unwrap();
-    assert!(crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None).is_none());
+    assert!(crate::thumbs::thumb(&d.join("b.jpg"), &dirs, false, None, None).is_none());
     assert_eq!(crate::thumbs::sweep(&dirs), 1); assert_eq!(count(), 1);
     // a picture replaced by another under the same name: a new copy, the old one swept
     std::thread::sleep(std::time::Duration::from_millis(1100));
-    let before = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None).unwrap().0;
+    let before = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None, None).unwrap().0;
     assert!(ff(&["-f", "lavfi", "-i", "testsrc2=size=1200x1600", "-frames:v", "1", &s(&d.join("a.jpg"))]));
-    let after = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None).unwrap().0;
+    let after = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None, None).unwrap().0;
     assert_ne!(before, after, "the new picture's copy");
     assert_eq!(crate::thumbs::sweep(&dirs), 1); assert_eq!(count(), 1);
     // a damaged copy in the cache, and a file that isn't a picture
     for e in fs::read_dir(&dirs.temp).unwrap().flatten() { if e.file_name() != "index.tsv" { fs::write(e.path(), b"xx").unwrap(); } }
-    let _ = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None);
+    let _ = crate::thumbs::thumb(&d.join("a.jpg"), &dirs, false, None, None);
     fs::write(d.join("not.jpg"), b"hello").unwrap();
-    let _ = crate::thumbs::thumb(&d.join("not.jpg"), &dirs, false, None);   // (given as it is, or nothing: nothing breaks)
+    let _ = crate::thumbs::thumb(&d.join("not.jpg"), &dirs, false, None, None);   // (given as it is, or nothing: nothing breaks)
     let _ = fs::remove_dir_all(&d);
 }

@@ -26,7 +26,6 @@ export class ThemeBackground {
     this.key = null;
     this._stop = null;
   }
-  get showing() { return !!this.key; }
   // the theme's own background is on screen (not just its overlay)
   get coversBackground() { return !!this.key && this.layers !== "ov"; }
 
@@ -94,8 +93,24 @@ export class ThemeBackground {
           return big.has(a) && (t == null || solid(t) >= 0.1);
         };
         const pick = (seen) => layers === "all" ? seen.map((v) => v.actor) : seen.filter((v) => isBg(v.actor, v.share) === (layers === "bg")).map((v) => v.actor);
-        // the textures, inflated as they arrive
+        // the textures, inflated as they arrive; an extracted PS3 Overlay's are its pictures (its
+        // Images folder: theme.images, one per texture): one deleted isn't drawn, one changed is
+        // drawn as it is now
+        const gone = new Set();
         data.textures.forEach((meta, i) => {
+          if (theme.images) {
+            const f = theme.images[i];
+            if (!f) { gone.add(i); return; }
+            fetch(assetUrl(f), { cache: "no-store" }).then((r) => { if (!r.ok) throw new Error(r.status); return r.blob(); }).then((b) => createImageBitmap(b, { premultiplyAlpha: "none", colorSpaceConversion: "none" }))
+              .then((bmp) => {
+                const c = new OffscreenCanvas(bmp.width, bmp.height), x = c.getContext("2d");
+                x.drawImage(bmp, 0, 0);
+                const px = x.getImageData(0, 0, bmp.width, bmp.height).data;
+                if (alive && !renderer.hasTexture(i)) renderer.setTexture(i, { ...meta, format: "rgba", width: bmp.width, height: bmp.height, levels: 1, data: new Uint8Array(px.buffer) });
+              })
+              .catch(() => gone.add(i));
+            return;
+          }
           fetch(assetUrl(join(theme.dir, `tex${i}.z`))).then((r) => r.arrayBuffer()).then(inflate)
             .then((bytes) => { if (alive && !renderer.hasTexture(i)) renderer.setTexture(i, { ...meta, data: bytes }); })
             .catch(() => {});
@@ -153,7 +168,7 @@ export class ThemeBackground {
           owed -= frames * step;
           for (let i = 0; i < frames; i++) scene.update(step);
           const seen = renderer.visible();
-          complete ||= data.textures.every((_, i) => renderer.hasTexture(i));
+          complete ||= data.textures.every((_, i) => renderer.hasTexture(i) || gone.has(i));
           if (!shown) {
             // shown once what's mostly in view can be drawn
             const solid = seen.filter((v) => v.share > 0.3 && v.actor.color[3] >= 1).map((v) => v.actor);

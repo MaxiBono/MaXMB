@@ -9,7 +9,7 @@
 
 import { loadFiles } from "./files.js";
 import { Params } from "./params.js";
-import { Wave } from "./sim.js";
+import { Wave, NX } from "./sim.js";
 import { cachedWarmRope } from "./wavecache.js";
 import { ParticleSystem } from "./particles.js";
 import { Renderer } from "./renderer.js";
@@ -49,8 +49,34 @@ export class OriginalWave {
     // isn't ready after START_LIMIT, or when its first frames stall (see _watch)
     this._lost = (e) => { e.preventDefault(); if (!this._destroyed) this._giveUp(new Error("the graphics context was lost")); };
     canvas.addEventListener("webglcontextlost", this._lost);
+    // (the time the page spends busy with other work -- the library being read, a song being
+    // decoded, menus being built -- is the system's, not the graphics card's: it's measured,
+    // the page's long tasks, and left out of the wave's timing, _watch and the start's limit)
+    // (a long task holding one of the wave's own frames is the wave's: it's timed as such)
+    this._busy = 0; this._frameAt = [];
+    try {
+      if ((PerformanceObserver.supportedEntryTypes || []).includes("longtask")) {
+        this._busyObs = new PerformanceObserver((l) => {
+          for (const e of l.getEntries()) {
+            const a = e.startTime, z = a + e.duration;
+            if (!this._frameAt.some((t) => t >= a && t <= z)) this._busy += e.duration;
+          }
+        });
+        this._busyObs.observe({ type: "longtask" });
+      }
+    } catch (e) { this._busyObs = null; }
     const deadline = performance.now() + START_LIMIT;
-    this._startT = setTimeout(() => { if (!this.ok && !this.failed) this._giveUp(new Error("the wave took too long to start")); }, START_LIMIT + 500);
+    const t0 = performance.now();
+    const startCheck = (extra) => {
+      this._startT = setTimeout(() => {
+        if (this.ok || this.failed) return;
+        // (the page busy for a good part of it: given that time again, once)
+        const busy = this._busy, span = performance.now() - t0;
+        if (!extra && busy > span * 0.25) { startCheck(true); return; }
+        this._giveUp(new Error("the wave took too long to start"));
+      }, START_LIMIT + 500);
+    };
+    startCheck(false);
     // (a missing or broken lines.qrc is marked .files: not the graphics card's fault)
     this.ready = loadFiles().catch((e) => { const x = e instanceof Error ? e : new Error(String(e)); x.files = true; throw x; }).then(async ({ archive, assets }) => {
       this.p = new Params(); this.p.load(archive);
@@ -207,6 +233,34 @@ export class OriginalWave {
       c[i + 1] = (mean + (y - mean) * sh.thick + sh.posY + x * sh.tilt) * w;
     }
   }
+  // The waves off (not drawn): the sheet the sparkles come off made level, as linkev's sparkles
+  // are with the waves off: each column's middle moved to the middle of the screen (with the
+  // Sparkle Height's / wave height's shift) and its spread above and below evened out to the
+  // sheet's average, so they're split evenly above and below. Its motion stays (the sparkles
+  // are given off by the sheet's moving surface).
+  _levelCtrl() {
+    const c = this.wave.ctrl, N = NX;
+    const mid = (this.shape && this.shape.posY) || 0;
+    const colMean = this._lvM || (this._lvM = new Float64Array(N)), colDev = this._lvD || (this._lvD = new Float64Array(N));
+    let devSum = 0, devN = 0;
+    for (let i = 0; i < N; i++) {
+      let m = 0, n = 0;
+      for (let j = 0; j < N; j++) { const o = (j * N + i) * 4, w = c[o + 3]; if (w > 1e-6) { m += c[o + 1] / w; n++; } }
+      m = n ? m / n : 0; colMean[i] = m;
+      let d = 0;
+      for (let j = 0; j < N; j++) { const o = (j * N + i) * 4, w = c[o + 3]; if (w > 1e-6) d += Math.abs(c[o + 1] / w - m); }
+      colDev[i] = n ? d / n : 0;
+      if (n) { devSum += colDev[i]; devN++; }
+    }
+    const avg = devN ? devSum / devN : 0;
+    for (let i = 0; i < N; i++) {
+      const k = colDev[i] > 1e-6 ? Math.max(0.25, Math.min(4, avg / colDev[i])) : 1;
+      for (let j = 0; j < N; j++) {
+        const o = (j * N + i) * 4, w = c[o + 3]; if (!(w > 1e-6)) continue;
+        c[o + 1] = (mid + (c[o + 1] / w - colMean[i]) * k) * w;
+      }
+    }
+  }
   // ---- the background on its own, read back now and then (the icons' and menus' colours)
   _bgPixels() {
     if (!this.ok) return null;
@@ -286,11 +340,16 @@ export class OriginalWave {
     // (not drawing for real: the timing starts over when it is again)
     if (this.lowPower || this.still || this.hidden || document.hidden) { this._watchFrom = 0; return; }
     if (ms > STALL_MS) { this._giveUp(new Error(`a frame held up the window for ${Math.round(ms)} ms`)); return; }
-    if (!this._watchFrom) { this._watchFrom = now; this._frames = 0; this._slow = 0; this._gapFrom = now; return; }
+    if (!this._watchFrom) { this._watchFrom = now; this._frames = 0; this._slow = 0; this._gapFrom = now; this._busyFrom = this._busy; return; }
     this._frames++;
     if (gap > SLOW_MS) this._slow++;
     if (now - this._watchFrom > WATCH_MS) {
-      const fps = this._frames / ((now - this._gapFrom) / 1000);
+      // the page's own work meanwhile (not the wave's): left out of the time; busy for more than a
+      // quarter of it, the timing starts over (nothing can be told about the graphics card then)
+      const span = now - this._gapFrom;
+      const other = this._busy - this._busyFrom;
+      if (other > span * 0.25) { this._watchFrom = 0; return; }
+      const fps = this._frames / (Math.max(1, span - other) / 1000);
       // (under 10 frames a second: the computer can't run it)
       const slow = this._frames >= 4 && fps < MIN_FPS && !window.__xmbSkipFpsCheck;   // (the check off: automated tests on a software renderer)
       // (slow twice in a row: not just a busy moment, like the system starting up)
@@ -302,6 +361,7 @@ export class OriginalWave {
   destroy() {
     this._destroyed = true;
     clearTimeout(this._startT); clearTimeout(this._healthyT);
+    try { this._busyObs && this._busyObs.disconnect(); } catch (e) {}
     if (this.canvas && this._lost) this.canvas.removeEventListener("webglcontextlost", this._lost);
     this.stop();
     if (this._onResize) window.removeEventListener("resize", this._onResize);
@@ -341,6 +401,8 @@ export class OriginalWave {
     const dt = Math.min(0.25, Math.max(0, gap / 1000));
     this._prev = now;
     const t0 = performance.now();
+    // (when its frames ran: the page's long tasks holding them are its own, see the constructor)
+    if (this._busyObs) { this._frameAt.push(t0); if (this._frameAt.length > 240) this._frameAt.splice(0, 120); }
     this._frame(dt, false);
     // (the time this frame held up the window, and the time since the last one)
     this._watch(performance.now() - t0, gap, now);
@@ -354,10 +416,15 @@ export class OriginalWave {
       const p = this.p, look = this._look();
       // the clock: the console's month and time of day (by the local clock)
       p.advance(dt);
-      // (the waves off: their rope isn't moved on, nothing of it is drawn)
+      // (the waves off: their rope is still moved on while the sparkles show -- they're given
+      // off by the wave's moving surface, as on the console, so a still rope gives off none --
+      // but nothing of it is drawn; with the sparkles off too, it isn't moved on)
+      const rope = this.wavesEnabled || look.particles;
       if (still) { this.wave.buildCtrl(p); }
-      else if (this.wavesEnabled) this.wave.simulate(dt, p, this.waveSpeed ?? 1, false);
-      if (still || this.wavesEnabled) this._shapeCtrl();   // (made again from the rope each time: never twice over the same)
+      else if (rope) this.wave.simulate(dt, p, this.waveSpeed ?? 1, false);
+      if (still || rope) this._shapeCtrl();   // (made again from the rope each time: never twice over the same)
+      // (the waves off: the sparkles in a level band across the middle of the screen, as linkev's)
+      if ((still || rope) && !this.wavesEnabled) this._levelCtrl();
       // the sparkles' camera, nudged by controller motion
       const sh = this._motionShift(dt), cam = this.r.pcam;
       const mv = [1, 0, 0, 0, 0, 1, 0, 0, 0, 0, 1, 0, sh[0] * 1.5, sh[1] * 1.5, -2, 1];

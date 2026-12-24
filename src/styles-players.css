@@ -4,6 +4,8 @@
 .vp { position: absolute; inset: 0; overflow: hidden; background: #000; color: #fff; }
 /* sized + centred by fit.js (Screen Mode) */
 .vp-video { position: absolute; left: 50%; top: 50%; transform: translate(-50%, -50%); width: 100%; height: 100%; background: #000; }
+/* (the videos next to the one playing, loaded beforehand: unseen until one is played, videoplayer.js _nearVideos) */
+.vp-video.vp-pre { visibility: hidden; pointer-events: none; }
 /* subtitles (drawn by the player, see _applySub): no box behind them, in the
    font in use and the Text Color, with a black outline that never changes */
 .vp-video::cue { color: transparent; background: transparent; text-shadow: none; }
@@ -189,14 +191,16 @@ body:has(.gamemenu.show) .tri-blur { display: block; }
    and show black when the background finished loading under an open menu);
    the background layers themselves are blurred instead, slightly enlarged so
    the blurred edges don't darken */
-#p3tbg, #wallpaper, #bgtint, #overlay, #wavegl, #wave { transition: filter .25s ease, scale .25s ease; }
+/* (blurred at once, not by a transition: a blur whose strength changes is drawn again for every layer
+   on every frame -- the wave and a video moving under it besides --, which made entering a menu stutter;
+   the menu's own fade-in covers the change) */
 /* (the Music Player shows the background as it is, like the Visualizer Wave;
    its own dialogs, such as Delete, blur it like the other dialogs) */
 /* Every blurred background is blurred the same, once: the full-screen menus,
    the △ panel, Trophy Collection, Settings' and Account Management's menus
    (body.lvl-blur), however one opens over another; the browser's only with
    Menu Blur: All (body.menublur-all), else only a menu opened over it */
-body:is(.menu-open, .lvl-blur, :has(.loading.show), :has(.colorpick.show), :has(.gamemenu.show)):not(.pv-open):not(.video-open):not(.mpvis):not(.nomenublur):not(:has(.musicplayer.show:not(.dlg))):not(.browser-open:not(.menublur-all):not(:has(.form.show, .loading.show, .colorpick.show))) :is(#p3tbg, #wallpaper, #bgtint, #overlay, #wavegl, #wave) {
+body:is(.menu-open, .lvl-blur, :has(.loading.show), :has(.colorpick.show), :has(.gamemenu.show)):not(.pv-open):not(.video-open):not(.mpvis):not(.nomenublur):not(:has(.musicplayer.show:not(.dlg))):not(.browser-open:not(.menublur-all):not(:has(.form.show, .loading.show, .colorpick.show))) :is(#p3tbg, #p3tov, #wallpaper, #bgtint, #overlay, #wavegl, #wave) {
   /* (6 px: the softness of the console's high quality captures, 45D09CD2 /
      420AD9EF / EA017303, measured by their detail against ours at each strength) */
   filter: blur(6px); scale: 1.02; }
@@ -267,7 +271,7 @@ body.gm-sub .item.gm-band::before { display: none; }
 /* (IMG_3678 -> IMG_3679: with the panel open the game's picture grows 1.36 x
    about its middle and its name, date and console badge move 3.42 % of the
    screen to the right, the name's size unchanged) */
-.item.item-game .art-frame { transition: width 0.24s ease, scale 0.2s ease; }
+.item.item-game .art-frame { transition: width 0.24s ease, height 0.24s ease, scale 0.2s ease; }
 .item.item-game .item-label, .item.item-game .game-fmt { transition: translate 0.2s ease, opacity .35s ease, margin-left .24s ease; }
 .item.item-game:is(.gm-band, .gm-open) .art-frame { scale: 1.36; }
 .item.item-game:is(.gm-band, .gm-open) .item-label, .item.item-game:is(.gm-band, .gm-open) .game-fmt { translate: 3.42vw 0; }
@@ -325,6 +329,9 @@ body:has(.musicplayer.show) .form.show { z-index: 86; }
 /* Theme Settings > Info Box Color: only the box's lines and the clock */
 :root.ib-custom .ib-box { border-color: color-mix(in srgb, var(--ib-color) 55%, transparent);
   box-shadow: inset 1px 1px 5px color-mix(in srgb, var(--ib-color) 30%, transparent), inset 1px -1px 5px color-mix(in srgb, var(--ib-color) 30%, transparent); }
+/* (and the background music box's, the info box mirrored: its glow from the other side, bgmbox.js) */
+:root.ib-custom .bgm-box { border-color: color-mix(in srgb, var(--ib-color) 55%, transparent);
+  box-shadow: inset -1px 1px 5px color-mix(in srgb, var(--ib-color) 30%, transparent), inset -1px -1px 5px color-mix(in srgb, var(--ib-color) 30%, transparent); }
 /* the clock icon: its own Clock Color (the Info Box Color leaves it as it is) */
 :root.clk-custom .ib-clock { color: var(--clock-color); }
 
@@ -333,7 +340,7 @@ body:has(.musicplayer.show) .form.show { z-index: 86; }
    that is redrawn on every frame of the title glow and slows everything down,
    so the bold look is drawn with a thin outline in the text's colour instead. */
 :root.user-font { font-synthesis: none; }
-:root.user-font :is(.item.sel .il-title, .il-vsub, .d-sub.d-warn, .d-warn-text, .dp-title, .gi-title,
+:root.user-font :is(.item.sel .il-title, .il-vsub, .d-sub.d-warn, .d-warn-text, .confirm-warn, .dp-title, .gi-title,
   .vp-dlg-opt.sel, .fc-level) { -webkit-text-stroke: 0.025em currentColor; }
 
 /* playlist pickers as a thumbnail grid (Photo Gallery style): a tick box on
@@ -365,6 +372,9 @@ img.sysicon.customicon { background: none; -webkit-mask: none; mask: none; objec
 :root[data-icons="inverted"] .custwrap .cust-gloss { mix-blend-mode: multiply;
   background: linear-gradient(180deg, rgba(255,255,255,1) 0%, rgba(255,255,255,1) 45%, rgba(170,170,170,1) 100%); }
 .sysicon.cust-solid { opacity: 1 !important; filter: none !important; }
+/* Icons > Icon Transparency Off (xmb-shared.js setIconSolid): an icon the CSS draws -- the Flat
+   style, an icon outside the menu, one not shaded yet -- with its see-through parts made solid */
+:root.icon-solid .sysicon.cust-solid:not(.xs-ready):not(.cs-ready):not(.lg-on) { filter: url(#icon-solid) !important; }
 /* a custom picture shaded with the Icon Style (_shadeCustomIcons): the shaded
    picture alone; with the Flat style and the Icon Color, its shape in that colour */
 .custwrap.cs-ready .cust-gloss { display: none; }

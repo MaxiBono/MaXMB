@@ -203,8 +203,11 @@ export class GameInfo {
     const shown = this.rows.slice(this.top, this.top + ROWS_VISIBLE);
     const thumbH = Math.max(12, ROWS_VISIBLE / n * 100), thumbT = max ? this.top / max * (100 - thumbH) : 0;
     const canEdit = this.top === 0 && !!this.onEdit;
+    // (the icon kept as it is while the details scroll: made anew, it was loaded and given its copy
+    // again each time -- prescale.js --, flashing)
+    const icon = this.icon && this._iconEl && this._iconEl.getAttribute("src") === this.icon ? this._iconEl : null;
     this.el.innerHTML = `
-      ${this.icon ? `<img class="gi2-icon" src="${this.icon}" alt="">` : ""}
+      ${this.icon && !icon ? `<img class="gi2-icon" src="${this.icon}" alt="">` : ""}
       <div class="gi2-scroll">
         ${this.top > 0 ? `<img class="gi2-arr up" src="${VP}arrow_up.png" alt="">` : ""}
         <div class="gi2-track"><div class="gi2-thumb" style="top:${thumbT}%;height:${thumbH}%"></div></div>
@@ -213,6 +216,8 @@ export class GameInfo {
       <div class="gi2-rows">${shown.map(([k, v]) => `<div class="gi2-row"><span class="gi2-k">${esc(k)}</span><span class="gi2-v">${esc(v)}</span></div>`).join("")}</div>
       <div class="gi2-note">This content can be used by users other than the buyers of the content. However, if all buyers are deleted, you will no longer be able to use the content.</div>
       <div class="gi2-foot">${canEdit ? `<span class="gi2-edit"><span class="cf-glyph">✕</span>Edit</span>` : ""}<span class="gi2-back"><span class="cf-glyph">○</span>Back</span></div>`;
+    if (icon) this.el.prepend(icon);
+    this._iconEl = this.icon ? this.el.querySelector("img.gi2-icon") : null;
   }
   onInput(a) {
     const max = Math.max(0, this.rows.length - ROWS_VISIBLE);

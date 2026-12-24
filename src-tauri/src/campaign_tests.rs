@@ -1,4 +1,4 @@
-//! The v2.0.0 test campaign's own checks (the parts the other tests didn't cover yet):
+//! The v2.1.0 test campaign's own checks (the parts the other tests didn't cover yet):
 //! PS3 games in every format, each started by the RPCS3 it's in, and what happens when
 //! their files change; which stores are asked, and how often; what's found offline.
 #![cfg(test)]
@@ -114,7 +114,8 @@ fn which_stores_are_asked_and_how_often() {
     let d = tmp("asks");
     let acc_key = acct("76561197960265829", "KEY");
     let acc_none = acct("", "");
-    let game = d.join("Game"); w(&game.join("Game.exe"), b"MZ");
+    // (Steam's own copy: in a Steam library)
+    let game = d.join("Lib/steamapps/common/Game"); w(&game.join("Game.exe"), b"MZ");
     // (the emulator's file: Goldberg's, in the game's folder)
     let emu_game = d.join("Emu"); w(&emu_game.join("steam_settings/local_save.txt"), "saves"); w(&emu_game.join("saves/400/achievements.json"), r#"{"A":{"earned":true,"earned_time":1}}"#);
     let r = asks(&acc_key, "rpcs3", "", &[]);

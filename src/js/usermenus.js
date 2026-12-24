@@ -8,7 +8,7 @@
 //    "Select from [Photo]" opens the photos (the same column, with their names:
 //    All / By Month / By Year / By Album with □ Group Content, folders open
 //    with ✕, "Select from Preset Images" goes back to the presets).
-import { avatarSrc, isStockAvatar } from "./ui.js";
+import { artWait, avatarSrc, isStockAvatar } from "./ui.js";
 
 const esc = (s) => String(s ?? "").replace(/[&<>"']/g, (c) => ({ "&": "&amp;", "<": "&lt;", ">": "&gt;", '"': "&quot;", "'": "&#39;" }[c]));
 const foot = (enter) => `<div class="confirm-foot uc-foot"><span class="cf-hint" data-a="enter"><span class="cf-glyph cf-x">✕</span>${esc(enter)}</span>` +
@@ -52,6 +52,10 @@ export class UserInfo {
 const STEP = 6.8, BOX_GAP = 9.75 + 4.6;   // (half the box + the gap to the first small one)
 const WIN = 8;                            // rows kept either side of the chosen one
 const offs = (d) => d === 0 ? 0 : Math.sign(d) * (BOX_GAP + (Math.abs(d) - 1) * STEP);
+// (moved with Up / Down as the XMB's own lists are, xmb.js _smoothList: each row given its new
+// place at once and drawn as far from it as it was, that distance shrinking by 0.6 every 1/30 s;
+// a held direction at the lists' pace, main.js holdPace, more rows a repeat when held long)
+const SMOOTH_TAU = (1000 / 30) / Math.log(1 / 0.6);
 export class IconChooser {
   constructor(audio) { this.audio = audio; this.el = document.getElementById("form"); }
   // presets: [refs]; current: the icon in use; photos: { modes:[{id,label}],
@@ -79,6 +83,7 @@ export class IconChooser {
   }
   // a full redraw: a new list (another view, mode or folder)
   _render() {
+    if (this._raf) { cancelAnimationFrame(this._raf); this._raf = 0; }
     const items = this._items(), n = items.length, pv = this.view === "preset";
     this.i = Math.max(0, Math.min(this.i, n - 1));
     this.el.className = `form show ichoose ${pv ? "ic-preset" : "ic-photo"}`; document.body.classList.add("menu-open");
@@ -98,6 +103,7 @@ export class IconChooser {
     this.el.querySelectorAll(".ic-btn").forEach((b) => b.addEventListener("click", () => { this.focus = "btn"; this.btn = +b.dataset.b; this.onInput("enter"); }));
     this.el.querySelectorAll(".uc-foot [data-a]").forEach((n2) => n2.addEventListener("click", () => this.onInput(n2.dataset.a)));
     this._layout(null);
+    if (!pv) this.el.querySelectorAll(".ic-pcol, .ic-opened").forEach((x) => this._waitPics(x));
   }
   // place the rows around the chosen one; prev: the chosen index before the
   // move (new rows start where they were then, so they slide in)
@@ -123,6 +129,7 @@ export class IconChooser {
       }
     }
     if (fresh.length) { void this.$col.offsetHeight; fresh.forEach((r) => r.classList.remove("noanim")); }
+    if (!pv) fresh.forEach((r) => this._waitPics(r));
     for (const [k, r] of this.rows) {
       const d = k - this.i;
       r.style.top = `calc(50% + ${offs(Math.max(-WIN - 1, Math.min(WIN + 1, d)))}vh)`;
@@ -130,6 +137,15 @@ export class IconChooser {
       if (!want.has(k)) { this.rows.delete(k); setTimeout(() => r.remove(), 320); }
     }
     this._focusMarks();
+  }
+  // a photo still loading: the loading icon in its place, the Photo section's icon in its middle,
+  // as in the Photo column (xmb-shared.js watchArtLoading)
+  _waitPics(root) {
+    const flat = this.photos && this.photos.flat;
+    root.querySelectorAll("img.ic-pic").forEach((img) => {
+      // (one that can't be shown keeps the loading icon, ui-core.js artWait)
+      artWait(img, flat);
+    });
   }
   // inside a folder (IMG_3610): the opened folder on the left with ◀ beside
   // it, the rest of the list it came from dimmed in its own column
@@ -155,9 +171,41 @@ export class IconChooser {
     this.el.querySelectorAll(".ic-btn").forEach((b, k) => b.classList.toggle("sel", this.focus === "btn" && this.btn === k));
   }
   _move(d) {
-    const was = this.i; this.i += d;
+    const n = this._items().length, rep = !!window.__inputRepeat;
+    this._holdN = rep ? (this._holdN || 0) + 1 : 0;
+    const k = Math.max(1, Math.min(this._holdN < 45 ? 1 : this._holdN < 90 ? 2 : this._holdN < 150 ? 4 : 10, Math.floor(n / 10)));
+    const was = this.i, to = Math.max(0, Math.min(n - 1, this.i + d * k));
+    if (to === was) return;
     this.audio.play(d < 0 ? "cursor_up" : "cursor_down", 0.35);
+    // (where each row is seen now: its place and what's left of its way)
+    const seen = new Map();
+    for (const r of this.rows.values()) seen.set(r, (parseFloat(getComputedStyle(r).top) || 0) + (r._sy || 0));
+    this.i = to;
+    this.$col.classList.add("smooth");
     this._layout(was);
+    const vh = window.innerHeight / 100, mid = this.$col.clientHeight / 2, clamp = (x) => Math.max(-WIN - 1, Math.min(WIN + 1, x));
+    for (const [kk, r] of this.rows) {
+      const now = parseFloat(getComputedStyle(r).top) || 0;
+      const from = seen.has(r) ? seen.get(r) : mid + offs(clamp(kk - was)) * vh;
+      r._sy = from - now; r.style.translate = `0 ${r._sy.toFixed(3)}px`;
+    }
+    if (this._endRaf) { cancelAnimationFrame(this._endRaf); this._endRaf = 0; }
+    if (!this._raf) { this._at = performance.now(); this._raf = requestAnimationFrame(() => this._tick()); }
+  }
+  _tick() {
+    this._raf = 0;
+    const now = performance.now(), dt = Math.min(100, now - this._at); this._at = now;
+    const keep = Math.exp(-dt / SMOOTH_TAU), r2 = window.devicePixelRatio || 1;
+    let moving = false;
+    for (const r of this.rows.values()) {
+      if (!r._sy) continue;
+      r._sy *= keep;
+      const y = Math.round(r._sy * r2) / r2;
+      if (!y) { r._sy = 0; r.style.translate = ""; } else { r.style.translate = `0 ${y.toFixed(3)}px`; moving = true; }
+    }
+    if (moving) this._raf = requestAnimationFrame(() => this._tick());
+    // (at rest: the rows' usual slides back, a frame after the last is in place)
+    else this._endRaf = requestAnimationFrame(() => { this._endRaf = 0; if (!this._raf && this.$col) this.$col.classList.remove("smooth"); });
   }
   close() { this.el.className = "form"; this.el.innerHTML = ""; document.body.classList.remove("menu-open"); }
   _press() {

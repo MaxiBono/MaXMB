@@ -32,6 +32,9 @@ export const ACTIONS = [
   { id: "brnexttab", label: "Browser: Next Tab", pad: "R2" },
   { id: "brfullscreen", label: "Browser: Full Screen", pad: "L3" },
   { id: "quit", label: "Close System", pad: "\u2014" },
+  { id: "musicprev", label: "Music: Previous", pad: "\u2014" },
+  { id: "musicplay", label: "Music: Pause / Continue", pad: "\u2014" },
+  { id: "musicnext", label: "Music: Next", pad: "\u2014" },
 ];
 
 export const DEFAULT_BINDS = {
@@ -49,6 +52,10 @@ export const DEFAULT_BINDS = {
   brfullscreen: ["F11", ""],
   // closes the app at once (a safeguard if it slows down or gets stuck)
   quit: ["F4", ""],
+  // the background music, anywhere in the system but the Music Player and the Video Player:
+  // back to the song's start, or the song before (as the Music Player's Previous); pause /
+  // continue; the next song
+  musicprev: ["F7", ""], musicplay: ["F8", ""], musicnext: ["F9", ""],
 };
 
 export const Keybinds = {

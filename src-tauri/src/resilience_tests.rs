@@ -1,4 +1,4 @@
-//! The v2.0.0 test campaign, part 2: what happens when things go wrong around the system --
+//! The v2.1.0 test campaign, part 2: what happens when things go wrong around the system --
 //! the disk filling up while it saves, several saves at once, a scraping stopped in the middle --,
 //! that what's secret never lands plain on disk, and that the friends' trophy levels only ask
 //! Steam about the friends that need it.

@@ -16,6 +16,7 @@ import { call, noExt, logLine } from "./api.js";
 import { ListPicker, volMarkup, volGain, VOL_STEPS } from "./ui.js";
 import { fitMedia } from "./fit.js";
 import { PadNav, VIDEO_LINKS, nodeX } from "./padnav.js";
+import { MediaPool } from "./mediapool.js";
 
 const VP = "./assets/icons/vp/";
 // pictures shared with the music player (one copy each, in the system icons)
@@ -97,8 +98,9 @@ export class VideoPlayer {
     window.removeEventListener("resize", this._onResize);
     if (this._subs) this._closeSubs(false);
     try { this.video.pause(); this.video.removeAttribute("src"); this.video.load(); } catch (e) {}
+    clearTimeout(this._nearT); if (this._pool) this._pool.clear(); this._plans = null;
     try { if (this._actx) this._actx.close(); } catch (e) {}
-    this._actx = null; this._srcNode = null;
+    this._actx = null; this._srcNode = null; this._srcNodes = null;
     this._resetThumbs();
     this.el.classList.remove("show"); this.el.innerHTML = "";
     document.body.classList.remove("menu-open", "video-open");
@@ -143,13 +145,20 @@ export class VideoPlayer {
       target: q(".vp-target"), subs: q(".vp-subs") };
     this.video = q(".vp-video");
     const v = this.video;
-    v.addEventListener("timeupdate", () => this._tick());
-    v.addEventListener("loadedmetadata", () => { this._tick(); this._applyScreen(); });
-    v.addEventListener("play", () => { this._renderStatus(); this._renderRates(); });
-    v.addEventListener("pause", () => { this._renderStatus(); this._renderRates(); });
-    v.addEventListener("ended", () => this._ended());
-    v.addEventListener("error", () => this._onError());
+    // (what the playing video tells: moved with it to the next video's element, see _swapVideo)
+    this._von = { timeupdate: () => this._tick(), loadedmetadata: () => { this._tick(); this._applyScreen(); },
+      play: () => { this._renderStatus(); this._renderRates(); }, pause: () => { this._renderStatus(); this._renderRates(); },
+      ended: () => this._ended(), error: () => this._onError() };
+    this._bindVideo(v, true);
     v.volume = volGain(this.volLevel);
+    // the videos next to the one playing (the next one, the one before), loaded beforehand in
+    // elements of their own, unseen, so going to one starts it at once (mediapool.js, _nearVideos)
+    this._pool = new MediaPool(() => {
+      const nv = document.createElement("video");
+      nv.className = "vp-video vp-pre"; nv.playsInline = true; nv.crossOrigin = "anonymous";
+      this.video.after(nv); return nv;
+    }, 3, (el) => el.remove());
+    this._plans = new Map();
     // live bitrates (Chromium's decoded-byte counters), once a second while playing
     this._rateT = setInterval(() => this._sampleRates(), 1000);
     this._nodes = [...this.el.querySelectorAll(".mp2-btn")];
@@ -157,6 +166,64 @@ export class VideoPlayer {
     this._applyToggles(); this._syncSel(); this._renderVol();
   }
 
+  _bindVideo(el, on) { for (const [k, f] of Object.entries(this._von)) el[on ? "addEventListener" : "removeEventListener"](k, f); }
+  // how a video is played (straight from its file, or a playable copy): asked once, kept while
+  // it's the one playing or next to it
+  _planFor(it) {
+    const k = it && it.path; if (!k) return Promise.resolve(null);
+    let p = this._plans && this._plans.get(k);
+    if (!p) { p = call("video_plan", { path: k }).catch(() => null); if (this._plans) this._plans.set(k, p); }
+    return p;
+  }
+  // the address it plays from, as _load plays it (null: it needs a playable copy made first)
+  _urlFor(it, plan) {
+    if (plan && plan.cached) return this.resolve({ path: plan.cached });
+    if (plan && plan.mode && plan.mode !== "direct") return null;
+    if (!plan && REMUX_FIRST.test(it.path || "")) return null;
+    return this.resolve(it);
+  }
+  // play from this address: the element loaded beforehand for it, if there's one (at once)
+  _setSrc(url) {
+    const got = this._pool && this._pool.take(url);
+    if (got) this._swapVideo(got); else this.video.src = url;
+    this.video.play().catch(() => {});
+    // (the ones next to it loaded a moment after it starts, not while it's still loading)
+    clearTimeout(this._nearT);
+    this._nearT = setTimeout(() => this._nearVideos(), 1500);
+  }
+  _swapVideo(nv) {
+    const old = this.video;
+    if (nv === old) return;
+    this._bindVideo(old, false); try { old.pause(); } catch (e) {}
+    old.classList.add("vp-pre"); nv.classList.remove("vp-pre");
+    this.video = nv; this._bindVideo(nv, true);
+    nv.volume = volGain(this.volLevel);
+    // (Audio Options' left / right: the new video's sound through the same graph)
+    if (this._actx) {
+      try {
+        (this._srcNodes ||= new WeakMap()).set(old, this._srcNode);
+        let s = this._srcNodes.get(nv);
+        if (!s) { s = this._actx.createMediaElementSource(nv); this._srcNodes.set(nv, s); }
+        try { this._srcNode.disconnect(); } catch (e) {}
+        this._srcNode = s; s.connect(this._split);
+      } catch (e) {}
+    }
+    this._applyScreen(); this._tick();
+    this._pool.put(old.getAttribute("src"), old);
+  }
+  // the videos next to this one: the next one and the one before (as they'd play: from their file
+  // or their playable copy; one that needs a copy made first isn't loaded beforehand)
+  async _nearVideos() {
+    const n = this.items.length, i = this.idx;
+    if (this._closed || n < 2) { if (this._pool) this._pool.clear(); return; }
+    const near = [this.items[(i + 1) % n], this.items[(i - 1 + n) % n]];
+    const plans = await Promise.all(near.map((it) => this._planFor(it)));
+    if (this._closed || this.idx !== i) return;
+    // (the plans kept: the ones of these and of the one playing)
+    const keep = new Set([this.item.path, ...near.map((it) => it.path)]);
+    for (const k of [...this._plans.keys()]) if (!keep.has(k)) this._plans.delete(k);
+    this._pool.want(near.map((it, j) => this._urlFor(it, plans[j])));
+  }
   async _load() {
     const it = this.item;
     this._normalSpeed(false);
@@ -171,14 +238,14 @@ export class VideoPlayer {
     this._syncSel();
     // how to play it: straight from the file, or from ffmpeg's playable copy
     // (already there when the video was preloaded or played before)
-    let plan = null;
-    try { plan = await call("video_plan", { path: it.path }); } catch (e) {}
+    // (asked beforehand for the videos next to the one playing: known at once)
+    const plan = await this._planFor(it);
     if (this._closed || this.item !== it) return;
     this._planMode = (plan && plan.mode) || "";
-    if (plan && plan.cached) { this._prepared = 1; this._from = "saved"; this.video.src = this.resolve({ path: plan.cached }); this.video.play().catch(() => {}); }
+    if (plan && plan.cached) { this._prepared = 1; this._from = "saved"; this._setSrc(this.resolve({ path: plan.cached })); }
     else if (plan && plan.mode && plan.mode !== "direct") this._prepare(plan.mode === "convert");
     else if (!plan && REMUX_FIRST.test(it.path || "")) this._prepare(false);
-    else { this.video.src = this.resolve(it); this.video.play().catch(() => {}); }
+    else this._setSrc(this.resolve(it));
     try {
       const info = await call("video_info", { path: it.path });
       if (this._closed || this.item !== it) return;
@@ -193,6 +260,7 @@ export class VideoPlayer {
   _onError() {
     if (this._closed || this._converting) return;
     const it = this.item, e = this.video.error;
+    if (this._plans) this._plans.delete(it.path);   // (asked again next time: its copy may change)
     const why = e ? `code ${e.code}${e.message ? `: ${e.message}` : ""}` : "no reason given";
     const from = this._from;
     logLine("warn", `video: ${noExt(it.name || it.title || "")} wouldn't play from ${from === "file" ? "its file" : from === "saved" ? "its saved playable copy" : "its playable copy"} (${why})`);
@@ -214,6 +282,7 @@ export class VideoPlayer {
       const out = await call("video_prepare", { path: it.path, full });
       if (this._closed || this.item !== it) return;
       this._converting = false; this._note(""); this._from = "made";
+      if (this._plans) this._plans.delete(it.path);   // (it has a playable copy now)
       this._resetThumbs();
       this.video.src = this.resolve({ path: out });
       this.video.play().catch(() => {});

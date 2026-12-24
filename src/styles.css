@@ -41,7 +41,7 @@ input::-ms-reveal, input::-ms-clear { display: none !important; }
 .wallpaper.ready { background: #000; }
 .wallpaper.show { display: block; }
 /* the Music Player's Visualizer Wave: only the wave's own background, wave and sparkles behind it */
-body.mpvis #wallpaper, body.mpvis #overlay, body.mpvis #p3tbg, body.mpvis #bgtint { visibility: hidden; }
+body.mpvis #wallpaper, body.mpvis #overlay, body.mpvis #p3tbg, body.mpvis #p3tov, body.mpvis #bgtint { visibility: hidden; }
 .bgtint { position: fixed; inset: 0; z-index: 0; display: none; pointer-events: none; }
 .bgtint.show { display: block; }
 .overlaylayer { position: fixed; inset: 0; z-index: 0; display: none; pointer-events: none; }
@@ -76,17 +76,19 @@ body.mpvis #wallpaper, body.mpvis #overlay, body.mpvis #p3tbg, body.mpvis #bgtin
 .ib-profile { position: absolute; left: 0; top: 0; bottom: 0; width: 9vw; font-size: 2.5vh; }
 .ib-profile.ib-hide { visibility: hidden; }
 .ib-profile > * { position: absolute; top: 50%; transform: translateY(-50%); }
-.ib-plus { left: 0.24vw; width: 3.2vh; height: 3.2vh; object-fit: contain; visibility: hidden; }
+/* (the PlayStation®Plus mark, the friends icon and the message icon are drawn as the menu's icons
+   are, clock.js _iconHTML: .ib-profile before them, over the icons' own size) */
+.ib-profile .ib-plus { left: 0.24vw; width: 3.2vh; height: 3.2vh; object-fit: contain; visibility: hidden; }
 .ib-plus.on { visibility: inherit; }   /* (inherit, so a hidden info box hides it too) */
 .ib-plus:not(.on) { visibility: hidden; }
 .ib-avatar { left: 2.29vw; width: 2.78vh; height: 2.78vh; object-fit: cover; opacity: 1; }
 .ib-friends { left: 4.48vw; display: flex; align-items: center; gap: 0.26vw; line-height: 1; }
-.ib-dot { width: 1.95vh; height: 1.95vh; flex: 0 0 auto; border-radius: 0.25vh;
-  background: var(--ib-friends-img, url('./assets/icons/avatars/stock/square_grey.png')) center/contain no-repeat; }
+.ib-profile .ib-dot { width: 1.95vh; height: 1.95vh; flex: 0 0 auto; position: relative; }
+.ib-profile img.ib-dot { object-fit: contain; }
 .ib-count { display: block; font-size: 1.75vh; line-height: 1; transform: translateY(0.32vh); }   /* digits centred on the friends icon */
 /* message mark (when any friend card has one): capture x 1509-1531, centred
    on the box (the 128 px texture's glyph is 64 px wide) */
-.ib-mail { left: 9.95vw; transform: translate(-50%, -50%) !important; width: 4.07vh; height: 4.07vh; object-fit: contain; visibility: hidden; }
+.ib-profile .ib-mail { left: 9.95vw; transform: translate(-50%, -50%) !important; width: 4.07vh; height: 4.07vh; object-fit: contain; visibility: hidden; }
 .ib-mail.on { visibility: inherit; }   /* digits about as tall as the friends icon, smaller than the date / time */
 /* before anyone has logged in, the box is the short one (Log In capture: x 1509) */
 body.no-user .ib-box { width: 21.4vw; }
@@ -123,6 +125,62 @@ body.ib-grow .ib-profile { transition: opacity .35s ease .35s, visibility 0s lin
 /* (the clock's shadow: the one cast down and right, and the one its ring casts in on its face) */
 :root.clk-noshadow .ib-clock { filter: none; }
 :root.clk-noshadow .ib-clock .ib-face { display: none; }
+
+/* ---------- top-left background music box (bgmbox.js): the info box mirrored ---------- */
+/* open on the left, from the screen's edge; its outline, fill and inner glow the info box's, its
+   closed side's corners slightly rounded. Its content starts where the info box's ends on the right
+   (5.885vw from the edge): the cover, the song over "Artist / Album", the Music Player's button and
+   the time. As long as its text needs, up to the middle of the screen (longer text scrolls). */
+/* (over everything the background music is heard with: the menus, the Photo Viewer, the browser's
+   chrome; under the screenshot's notice and the on-screen keyboard) */
+.bgmbox { position: fixed; top: 6.85vh; left: 0; z-index: 94; color: var(--text); pointer-events: none;
+  max-width: 50vw; visibility: hidden; transform: translateX(calc(-100% - 1vw));
+  /* (slides as the info box grows after logging in: its timing and easing) */
+  transition: transform .55s cubic-bezier(.22,.8,.3,1), visibility 0s linear .55s; }
+.bgmbox.on { visibility: visible; transform: none; transition: transform .55s cubic-bezier(.22,.8,.3,1), visibility 0s; }
+.bgm-box { display: flex; align-items: center; gap: 0.9vw; height: 5.37vh; box-sizing: border-box; max-width: 50vw;
+  padding: 0 1.1vw 0 5.885vw;
+  /* (its length changing: its right edge slides, as the info box grows -- bgmbox.js _fit) */
+  transition: width .55s cubic-bezier(.22,.8,.3,1);
+  border: 1px solid rgba(255,255,255,0.36); border-left: none; border-radius: 0 0.37vh 0.37vh 0;
+  background: rgba(0,0,0,0.035);
+  box-shadow: inset -1px 1px 5px rgba(255,255,255,0.22), inset -1px -1px 5px rgba(255,255,255,0.22); }
+.bgm-art { width: 4.1vh; height: 4.1vh; flex: 0 0 auto; display: flex; align-items: center; justify-content: center; overflow: hidden; }
+.bgm-cover { width: 100%; height: 100%; object-fit: cover; box-shadow: 0 0 0 1px rgba(255,255,255,0.35), 0.2vh 0.3vh 0.6vh rgba(0,0,0,0.5); }
+.bgm-art .sysicon { width: 3.8vh; height: 3.8vh; background: var(--icon-color); opacity: 0.85;
+  -webkit-mask-repeat: no-repeat; mask-repeat: no-repeat; -webkit-mask-position: center; mask-position: center;
+  -webkit-mask-size: contain; mask-size: contain; }
+/* (the names clip their own letters -- a long one scrolls --, the column itself nothing: its clip
+   cut their shadows off, drawn past the names' boxes; and room above and below the letters inside
+   each name's clipping box, so the tops and tails of the letters and their shadow aren't cut off,
+   the text staying where it was) */
+.bgm-tx { display: flex; flex-direction: column; justify-content: center; gap: 0.35vh; min-width: 0; flex: 0 1 auto; }
+.bgm-song, .bgm-sub { white-space: nowrap; overflow: hidden; line-height: 1.05; padding: 0.6vh 0; margin: -0.6vh 0; }
+.bgm-song { font-size: 1.95vh; }
+.bgm-sub { font-size: 1.62vh; opacity: 0.82; }
+.bgm-tm { display: inline-flex; align-items: center; gap: 0.45vw; flex: 0 0 auto; white-space: nowrap; font-size: 2.27vh; line-height: 1; }
+.bgm-tc { display: inline-flex; align-items: center; gap: 0.35em; }
+/* (the time so far see-through, the song's length solid -- the "/" with the time so far) */
+.bgm-cur, .bgm-sl { opacity: 0.7; }
+.bgmbox.bgm-nolen :is(.bgm-sl, .bgm-tot) { display: none; }
+/* the Internet Browser (prototype M4): LibreWolf's page is a window of its own over the system, from
+   21.5vw in (xmb-browser.js _browserScreenRect), so the box keeps left of it and clear of it: as wide
+   as that room (20.7vw), its height kept, its content from 2.4vw in, the names taking what's left
+   (scrolling), the times stacked (now over total) after the button */
+body.browser-open .bgmbox, body.browser-open .bgm-box { max-width: none; width: 20.7vw !important; }   /* (over the length bgmbox.js _fit holds) */
+body.browser-open .bgm-box { padding: 0 0.8vw 0 2.4vw; gap: 0.6vw; }
+body.browser-open .bgm-tx { flex: 1 1 auto; gap: 0.3vh; }
+body.browser-open .bgm-tm { gap: 0.6vw; }
+body.browser-open .bgm-tc { flex-direction: column; align-items: flex-end; gap: 0.3vh; font-size: 1.7vh; }
+body.browser-open .bgm-sl { display: none; }
+/* (the Music Player's own button, small: its picture in the Icon Style and Icon Color, playericons.js) */
+.bgm-tm .bgm-btn { width: 3.3vh; height: 3.3vh; margin: 0; flex: 0 0 auto; display: inline-block; }
+/* (the info box's text shadows; Date and Time Shadows Off: none) */
+.bgm-song, .bgm-sub, .bgm-cur, .bgm-sl, .bgm-tot { filter: drop-shadow(0.463vh 0.370vh 0.185vh rgba(0,0,0,0.45)); }
+:root.ib-noshadow :is(.bgm-song, .bgm-sub, .bgm-cur, .bgm-sl, .bgm-tot) { filter: none; text-shadow: none; }
+/* (nothing of it before and during the intro, before a user is entered, in a game, nor in the
+   Music Player or the Video Player: no background music there) */
+body:is(.booting, .intro-hold, .boot-loading, .no-user, .in-game, :has(#musicplayer.show), :has(#mediaview.show .vp)) #bgmbox { visibility: hidden !important; }
 
 /* ---------- XMB cross ---------- */
 .xmb { position: fixed; inset: 0; z-index: 10; opacity: 0; pointer-events: none; transition: opacity 0.5s ease, transform .22s ease; }
@@ -167,7 +225,7 @@ body.ib-grow .ib-profile { transition: opacity .35s ease .35s, visibility 0s lin
 :root[data-icons="flat"] .sysicon:not(.coloricon):not(.customicon):not(.themeown):not(.custwrap) { background: var(--icon-color) !important; }
 /* the XMB's tintable icons stay invisible until their glossy glass image is
    ready (no flash of the plain white fill) */
-:root[data-icons="xmbw"] #xmb .sysicon[data-sys]:not(.coloricon):not(.xs-ready):not(.xs-late) { background: none !important; }
+:root[data-icons="xmbw"] :is(#xmb, #infobox) .sysicon[data-sys]:not(.coloricon):not(.xs-ready):not(.xs-late) { background: none !important; }
 /* ---- "Glossy" icon style: the masked (tintable) icons are filled with the
    same translucent glossy sheen used by the description rectangle: a bright
    specular top fading to a soft translucent base: so they read as glossy glass
@@ -200,26 +258,28 @@ body.ib-grow .ib-profile { transition: opacity .35s ease .35s, visibility 0s lin
    fills the whole box: which made the PSN category sphere look oversized next
    to the masked icons. Scale colour icons down so their visual weight matches
    the masked glyphs (matches the real XMB). */
-.cat .coloricon { transform: scale(0.70); }
+.cat :is(.coloricon, .colormask) { transform: scale(0.70); }
 /* PlayStation®Network "Modern Version" (tex_psn): a 70 px circle, 102 px
    selected and sitting a little higher, title on one line */
-.cat .coloricon.ic-tex_psn { transform: scale(0.865); }
-.cat.sel .coloricon.ic-tex_psn { transform: translateY(-1vh) scale(0.865); }
+.cat :is(.coloricon, .colormask).ic-tex_psn { transform: scale(0.865); }
+.cat.sel :is(.coloricon, .colormask).ic-tex_psn { transform: translateY(-1vh) scale(0.865); }
 .cat:has(.ic-tex_psn) .cat-label { margin-top: calc(var(--cat-label-dy, 5.66vh) - 1.4vh); }
-.item-sys.coloricon { transform: scale(0.72); }
+.item-sys:is(.coloricon, .colormask) { transform: scale(0.72); }
 /* Some colour icons are large in their section reference (photo collage stack,
    the △○X□ sign-in/up button): size these to match the refs, overriding the
    uniform colour-icon scale. */
-.item-sys.coloricon.ic-photo_gallery { transform: scale(1.16); }
-.item:not(.sel) .item-sys.coloricon.ic-photo_gallery { transform: scale(0.95); }
-.item-sys.coloricon.ic-signup, .item-sys.coloricon.ic-signin { transform: scale(0.95); }
+.item-sys:is(.coloricon, .colormask).ic-photo_gallery { transform: scale(1.16); }
+.item:not(.sel) .item-sys:is(.coloricon, .colormask).ic-photo_gallery { transform: scale(0.95); }
+.item-sys:is(.coloricon, .colormask).ic-signup, .item-sys:is(.coloricon, .colormask).ic-signin { transform: scale(0.95); }
 /* What's New, chosen: its orange tile as large as in the PSN capture (2EE71D3A: 152 x 121 at
    490, 445 on 1920 x 1080), centred where it was */
-.item.sel .item-sys.coloricon.ic-whatsnew { transform: scale(0.893); }
+.item.sel .item-sys:is(.coloricon, .colormask).ic-whatsnew { transform: scale(0.893); }
 /* Sign In: the "Signing In" picture fades in over it while it's chosen */
 .signin-pair { position: relative; display: block; }
-.signin-pair > img { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transition: opacity .35s ease; }
+.signin-pair > :is(img, .sysicon) { position: absolute; inset: 0; width: 100%; height: 100%; object-fit: contain; transition: opacity .35s ease; }
 .signin-pair > .si-b { opacity: 0; }
+/* (Icon Color over Colored Icons: the colored pictures drawn as icons, sized as the pictures were) */
+.signin-pair > .sysicon { transition: opacity .35s ease; }
 .item.sel .signin-pair > .si-b { opacity: 1; }
 .item.sel .signin-pair > .si-a { opacity: 0; }
 
@@ -317,6 +377,11 @@ body.hide-cursor, body.hide-cursor * { cursor: none !important; }
 /* avatars loading (Avatar selection, PSN cards): the media loading icon in
    the middle of the box until the picture is there */
 .av-wait > img, .av-wait > canvas, .av-wait > video { opacity: 0 !important; }
+/* (a grid square's checkbox shows while its picture loads) */
+.av-wait > img.lpg-check { opacity: 1 !important; }
+/* a picture from the computer that can't be shown, where no loading icon can take its place: hidden,
+   never the webview's broken picture sign (ui-core.js) */
+img.img-failed { visibility: hidden !important; }
 .av-wait::before { content: ""; position: absolute; left: 50%; top: 50%; height: 26%; aspect-ratio: 1; z-index: 2; pointer-events: none;
   background: url('./assets/icons/system/loading_icon.png') center / contain no-repeat; animation: xmbSpinC 0.9s linear infinite; }
 /* (avatars in the XMB's columns: Users, Friends; the same sizes as above) */
@@ -424,26 +489,46 @@ body.gm-sub .item-setval, .item.gm-open .item-setval, .item.gm-band .item-setval
    filter: drop-shadow on the (unclipped) name row so the glow hugs the letters
    instead of being clipped into a rectangle by the marquee's overflow box. A
    constant dark drop-shadow underneath keeps it legible on the coloured card. */
+/* (the glow's strength, 0 to 1, is what pulses, and the filter is worked out from it: a pulsing
+   filter gets a layer of its own, which, once the card had grown, was put back on the screen's
+   pixels a moment later -- the name and the comment's bubble over it moved by half a pixel. Its
+   soft glow fades out as the wide ones fade in, each the same size all the time: a glow growing
+   and shrinking made the room the card is drawn in grow and shrink, and its text was put on the
+   screen's pixels anew at every step. At 0 and 1 the glow is the one it was) */
+@property --cng { syntax: "<number>"; inherits: false; initial-value: 0; }
 @keyframes xmbCardNameGlow {
-  0%, 100% { filter: drop-shadow(0 2px 2px rgba(0,0,0,0.5)) drop-shadow(0 0 4px rgba(255,255,255,0.35)); }
-  50% { filter: drop-shadow(0 2px 2px rgba(0,0,0,0.5)) drop-shadow(0 0 11px rgba(255,255,255,0.95)) drop-shadow(0 0 20px rgba(255,255,255,0.5)); }
+  0%, 100% { --cng: 0; }
+  50% { --cng: 1; }
+}
+.item.item-card.sel .fc-nm {
+  filter: drop-shadow(0 2px 2px rgba(0,0,0,0.5))
+          drop-shadow(0 0 4px rgba(255,255,255,calc(0.35 * (1 - var(--cng)))))
+          drop-shadow(0 0 11px rgba(255,255,255,calc(0.95 * var(--cng))))
+          drop-shadow(0 0 20px rgba(255,255,255,calc(0.5 * var(--cng))));
 }
 /* the default (stock) avatars on PSN cards sit inside the avatar window with a wide margin */
 .item.item-card .fc-avslot .fc-av.fc-stock { width: 57.8%; height: 57.8%; margin: 21.1%; object-fit: contain; }
-.item-avatar { width: 4.45vh; height: 4.45vh; object-fit: cover; opacity: 1; border-radius: 0.5vh; transition: width .24s ease, height .24s ease, scale .2s ease; }
-.item.sel .item-avatar { width: 10.4vh; height: 10.4vh; border-radius: 1.1vh; }   /* 112 px @1080 (Users capture) */
+/* (a row's avatar and media picture at rest on whole pixels of the screen, an even number of them across and
+   down: centred on its row's place -- a whole pixel too --, its edges land on whole pixels, drawn as sharp
+   as ever; growing or shrinking, it's drawn at each size in between, xmb.js _growTick. --px2: two pixels of
+   the screen, --px1: one, set by xmb.js for the display's scale) */
+:root { --px2: 2px; --px1: 1px; }
+/* (an Information screen's picture until its smoothed copy is in: prescale.js) */
+img.ps-hold { visibility: hidden !important; }
+.item-avatar { --aw: 4.45vh; width: round(nearest, var(--aw), var(--px2)); height: round(nearest, var(--aw), var(--px2)); object-fit: cover; opacity: 1; border-radius: 0.5vh; transition: width .24s ease, height .24s ease, scale .2s ease; }
+.item.sel .item-avatar { --aw: 10.4vh; border-radius: 1.1vh; }   /* 112 px @1080 (Users capture) */
 /* drilled-in anchor: the parent item that a sub-menu opened from, sitting to
    the left with a back arrow (like the real XMB). */
 .item.item-anchor { pointer-events: none; }
 /* the anchor keeps the selected-size icon (Music > album capture) */
 .item.item-anchor { --item-icon: 16.64vh; }
-.item.item-anchor .item-avatar { width: 10.4vh; height: 10.4vh; }
+.item.item-anchor .item-avatar { --aw: 10.4vh; }
 /* a user's own picture: the whole picture, no rounded-square crop */
 .item-avatar.item-photo { width: auto; max-width: 8vh; object-fit: contain; border-radius: 0; }
 .item.sel .item-avatar.item-photo, .item.item-anchor .item-avatar.item-photo { width: auto; max-width: 18.5vh; border-radius: 0; }
-.item.item-anchor .art-frame { width: 16.56vw; }
-.item.item-anchor .art-frame.photo-thumb { width: 13.3vh; }
-.item.item-anchor .art-frame.music-art { width: 17.96vh; }
+.item.item-anchor .art-frame { --fw: 16.56vw; }
+.item.item-anchor .art-frame.photo-thumb { --fw: 13.3vh; }
+.item.item-anchor .art-frame.music-art { --fw: 17.96vh; }
 .item.item-anchor .folder-frame { width: 16vh; height: 16vh; }
 .item.item-anchor .folder-frame.folder-photo { width: 21.3vh; }
 .item.item-anchor .folder-frame.folder-video, .item.item-anchor .folder-frame.folder-game { width: 28.2vh; }   /* (a game folder in its own shape too: its picture stays inside it) */
@@ -452,40 +537,48 @@ body.gm-sub .item-setval, .item.gm-open .item-setval, .item.gm-band .item-setval
   width: auto; height: 2.2vh; opacity: 0.85; }
 /* the parent's other rows, barely visible beside the anchor (icons only) */
 .item.item-ghost { pointer-events: none; opacity: 0.22; transform: translate(-50%, -50%) scale(0.75); }
+/* a row becoming one of them, or one of them a row again (xmb.js _drillAnim): its size eases along
+   with its movement, for 0.32 s -- a class, not the row's own style, so the list's own ways of moving
+   (styles-grids.css .item-col.smooth / .glide) still apply when it's moved up or down meanwhile */
+.item.item-sizing { transition: left 0.28s cubic-bezier(.34,1.08,.42,1), top 0.28s cubic-bezier(.34,1,.42,1), opacity 0.28s ease,
+  translate 0.2s ease, transform 0.28s cubic-bezier(.34,1,.42,1); }
 
 /* game art container at 16:9 so 16:9 icons/gifs/preview videos fill it exactly
    (no letterboxing, no cropping). object-fit: cover keeps any other ratio filling
    the frame gracefully. */
 /* game icons: the PS3 ICON0 shape (320x176): 318 px selected, 144 px otherwise
    (Game capture). A game with no artwork shows the plain translucent frame. */
-.art-frame { width: 7.5vw; aspect-ratio: 16 / 9; overflow: hidden; position: relative; transition: width 0.24s ease; }
-.item.sel .art-frame { width: 16.56vw; }
+.art-frame { --fw: 7.5vw; --far: calc(16 / 9); width: round(nearest, var(--fw), var(--px2)); height: round(nearest, calc(var(--fw) / var(--far)), var(--px2)); overflow: hidden; position: relative; transition: width 0.24s ease, height 0.24s ease; }
+.item.sel .art-frame { --fw: 16.56vw; }
 /* a game icon that isn't 16:9 (a square one, say): the frame takes the
    picture's own shape (--ar, between 1:1 and 16:9) at the same height, so it's
    never stretched or cut; wider pictures stay in the 16:9 frame, whole */
-.art-frame.ar-fit { aspect-ratio: var(--ar); width: calc(4.21875vw * var(--ar)); }
-.item.sel .art-frame.ar-fit, .item.item-anchor .art-frame.ar-fit { width: calc(9.315vw * var(--ar)); }
+.art-frame.ar-fit { --far: var(--ar); --fw: calc(4.21875vw * var(--ar)); }
+.item.sel .art-frame.ar-fit, .item.item-anchor .art-frame.ar-fit { --fw: calc(9.315vw * var(--ar)); }
 /* YouTube (TV/Video Services): the logo, a little bigger when chosen, the
    title close beside it as in the console's capture */
-.art-frame.yt-art, .art-frame.yt-art.ar-fit { width: 7.3vw; aspect-ratio: 600 / 239; overflow: visible; }
-.item.sel .art-frame.yt-art, .item.sel .art-frame.yt-art.ar-fit, .item.item-anchor .art-frame.yt-art { width: 9vw; }
+.art-frame.yt-art, .art-frame.yt-art.ar-fit { --fw: 7.3vw; --far: calc(600 / 239); overflow: visible; }
+.item.sel .art-frame.yt-art, .item.sel .art-frame.yt-art.ar-fit, .item.item-anchor .art-frame.yt-art { --fw: 9vw; }
+/* (Icon Color over Colored Icons: the picture drawn as an icon, filling its frame) */
+.art-frame.cc-art { overflow: visible; }
+.art-frame > .sysicon.art-mask { position: absolute; inset: 0; width: 100%; height: 100%; transform: none; margin: 0; }
 .item-game .art-frame:not(:has(img)) { background: rgba(255,255,255,0.17); }
 /* video icons (Change Icon): 16:9 thumbnails, 140x80 in the list and 367x211
    selected, centred on the column (Video capture); titles + the date line at
    x 759 like the games' */
-.art-frame.vid-thumb { width: 7.29vw; aspect-ratio: 140 / 80; background: #000; }
-.item.sel .art-frame.vid-thumb { width: 19.11vw; aspect-ratio: 367 / 211; }
+.art-frame.vid-thumb { --fw: 7.29vw; --far: calc(140 / 80); background: #000; }
+.item.sel .art-frame.vid-thumb { --fw: 19.11vw; --far: calc(367 / 211); }
 .art-frame.vid-thumb .art-img, .art-frame.vid-thumb .preview-vid { object-fit: cover; }
 /* titles line up with the other rows; only the selected (large) thumbnail
    pushes its own title out */
 .item.sel .item-label.il-video { margin-left: 10.21vw; }
 .il-vsub { font-size: 1.8vh; font-weight: 600; letter-spacing: 0.03em; opacity: 0.95; margin-top: -0.3vh; }
 /* photo thumbnails: square preview of the image (T8) */
-.art-frame.photo-thumb { width: 6.6vh; aspect-ratio: 1; border-radius: 0; }
-.item.sel .art-frame.photo-thumb { width: 13.3vh; }
+.art-frame.photo-thumb { --fw: 6.6vh; --far: 1; border-radius: 0; }
+.item.sel .art-frame.photo-thumb { --fw: 13.3vh; }
 /* song covers: 82 px, 194 px when selected (Music > album capture) */
-.art-frame.photo-thumb.music-art { width: 7.6vh; }
-.item.sel .art-frame.photo-thumb.music-art { width: 17.96vh; }
+.art-frame.photo-thumb.music-art { --fw: 7.6vh; }
+.item.sel .art-frame.photo-thumb.music-art { --fw: 17.96vh; }
 /* Photo previews show the whole image inside the square (letterboxed if needed),
    with straight edges: never cropped to fill. */
 .art-frame.photo-thumb .art-img { object-fit: contain; }

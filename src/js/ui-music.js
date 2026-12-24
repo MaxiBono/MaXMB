@@ -1,7 +1,8 @@
 // The Music Player and the Volume Control window (ui.js gathers every ui-*.js)
-import { call, Input } from "./api.js";
+import { call, Input, stepMark } from "./api.js";
 import { PadNav, MUSIC_LINKS, nodeX } from "./padnav.js";
 import { SpectrumTap } from "./ps3wave/spectrum.js";
+import { MediaPool } from "./mediapool.js";
 import { esc, mpIcon } from "./ui-core.js";
 
 // ------------------------------------------------------------- MusicPlayer
@@ -37,12 +38,13 @@ export class MusicPlayer {
     // (read with CORS from the start, so the visualizers can read the music
     // without loading the song again: switching to one never interrupts it)
     this.audioEl.crossOrigin = "anonymous";
-    this.audioEl.addEventListener("ended", () => this._onEnded());
-    this.audioEl.addEventListener("timeupdate", () => this._tick());
-    this.audioEl.addEventListener("play", () => this._renderStatus());
-    this.audioEl.addEventListener("pause", () => this._renderStatus());
-    this.audioEl.addEventListener("loadeddata", () => { this._err = false; this._tick(); });
-    this.audioEl.addEventListener("error", () => this._onAudioError());
+    // (what the playing element tells: moved with it to the next song's element, see _swapEl)
+    this._on = { ended: () => this._onEnded(), timeupdate: () => this._tick(), play: () => this._renderStatus(),
+      pause: () => this._renderStatus(), loadeddata: () => { this._err = false; this._tick(); }, error: () => this._onAudioError() };
+    this._bindEl(this.audioEl, true);
+    // the songs next to the one playing (the next one, the one before), loaded beforehand, so
+    // going to one starts it at once, with no wait between them (mediapool.js, _nearTracks)
+    this._pool = new MediaPool(() => { const a = new Audio(); a.crossOrigin = "anonymous"; return a; }, 3);
     this.shuffle = false; this.repeat = "off";
     this.volLevel = 5;                     // 1..9, 5 = "Normal"
     this.audioEl.volume = volGain(this.volLevel);
@@ -70,6 +72,42 @@ export class MusicPlayer {
     this.clusterOn = false; this.displayOn = false;
     this.nav = new PadNav(this.rows, MUSIC_LINKS);   // the console's D-pad paths (padnav.js)
   }
+  _bindEl(el, on) { for (const [k, f] of Object.entries(this._on)) el[on ? "addEventListener" : "removeEventListener"](k, f); }
+  // the next song's element, loaded beforehand, in place of the one that was playing (kept loaded
+  // for going back to it, while it's next to the one playing)
+  _swapEl(el) {
+    const old = this.audioEl;
+    if (el === old) return;
+    this._bindEl(old, false); try { old.pause(); } catch (e) {}
+    this.audioEl = el; this._bindEl(el, true);
+    if (this._tap) this._tap.attach(el);
+    this._pool.put(old.getAttribute("src"), old);
+    stepMark("Music Player: a song loaded beforehand played");
+  }
+  // the songs next to this one: the next (shuffle: the one chosen for next, now) and the one before
+  _nearTracks() {
+    if (this._closed) return;
+    const n = this.tracks.length; if (n < 2) { this._pool.clear(); return; }
+    if (this._nextIdx == null) {
+      if (this.shuffle) { let j = Math.floor(Math.random() * (n - 1)); if (j >= this.idx) j++; this._nextIdx = j; }
+      else this._nextIdx = (this.idx + 1) % n;
+    }
+    const near = [this.tracks[this._nextIdx], this.tracks[(this.idx - 1 + n) % n]];
+    this._pool.want(near.map((t) => this._urlOf(t)));
+    stepMark("Music Player: next songs loading beforehand");
+    // (one of them in a format the webview can't play, decoded before -- also in an earlier session
+    // --: its WAV looked for, never decoded here, and loaded beforehand in its place)
+    if (this.opts.findDecoded) for (const t of near) {
+      if (!t || (this.opts.decodedFor && this.opts.decodedFor(t))) continue;
+      const i = this.idx;
+      this.opts.findDecoded(t).then((w) => { if (w && !this._closed && this.idx === i) this._pool.want(near.map((x) => this._urlOf(x))); }).catch(() => {});
+    }
+  }
+  _urlOf(t) {
+    if (!t) return null;
+    const pre = this.opts.decodedFor && this.opts.decodedFor(t);
+    return this.resolve(pre ? { path: pre } : t);
+  }
   open(tracks, startIndex, resolveUrl, onClose, opts = {}) {
     this.tracks = tracks; this.resolve = resolveUrl; this.onClose = onClose; this.opts = opts || {};
     this._mm = () => this._wake(); window.addEventListener("mousemove", this._mm);
@@ -91,20 +129,21 @@ export class MusicPlayer {
     // background music) after we leave. The _closed flag also cancels any
     // in-flight async work (cover fetch, on-the-fly decode) that would
     // otherwise resume playback once its promise resolves.
-    this._closed = true;
+    this._closed = true; stepMark("Music Player closed");
     clearTimeout(this._idleT); clearTimeout(this._statusT); this._stopHold();
     if (this._mm) window.removeEventListener("mousemove", this._mm);
     if (this._blobUrl) { URL.revokeObjectURL(this._blobUrl); this._blobUrl = null; }
     try { this.audioEl.pause(); this.audioEl.removeAttribute("src"); this.audioEl.load(); } catch (_) {}
+    clearTimeout(this._nearT); this._pool.clear(); this._nextIdx = null;
     this._visualOff(); this._visStep = 0;
     clearTimeout(this._prepT);
     // (the Visualizers Cache: let go when the player closes, unless Save Cache in
     // System Directory keeps it for the next time; the sound graph rests meanwhile)
-    if (!(this.keepVisuals && this.keepVisuals())) this.freeVisuals();
+    if (!(this.keepVisuals && this.keepVisuals())) { this.freeVisuals(); stepMark("visualizers let go of"); }
     if (this._tap && this._tap.ctx && this._tap.ctx.state === "running") this._tap.ctx.suspend().catch(() => {});
     clearTimeout(this._noteT); this._dlg = null;
     this.el.classList.remove("show", "dlg"); this.el.innerHTML = ""; document.body.classList.remove("menu-open");
-    this.sfx.resumeBg();
+    this.sfx.resumeBg(); stepMark("background music on again");
     this.onClose && this.onClose();
   }
   async _load(autoplay) {
@@ -118,8 +157,16 @@ export class MusicPlayer {
     // straight away instead of hitting the native error → decode round-trip.
     const pre = this.opts.decodedFor && this.opts.decodedFor(t);
     if (pre) this._decodeTried = true;
-    this.audioEl.src = this.resolve(pre ? { path: pre } : t); this.audioEl.volume = volGain(this.volLevel);
+    const url = this.resolve(pre ? { path: pre } : t);
+    // (loaded beforehand, next to the one that was playing: it starts at once)
+    const got = this._pool.take(url);
+    if (got) { this._swapEl(got); this._err = false; }
+    else this.audioEl.src = url;
+    this.audioEl.volume = volGain(this.volLevel);
     if (autoplay && !this._closed) this.audioEl.play().catch(() => {});
+    // (the ones next to it loaded a moment after it starts, not while it's still loading)
+    this._nextIdx = null; clearTimeout(this._nearT);
+    this._nearT = setTimeout(() => this._nearTracks(), 1500);
     this._render();
     try { const url = await call("music_cover", { path: t.path });
       if (url && !this._closed && this.tracks[this.idx] === t) { this.coverUrl = url; this._renderArt(); } } catch (e) {}
@@ -137,6 +184,7 @@ export class MusicPlayer {
       this._err = false; this._decoding = true; this._tick();
       try {
         const wav = cached || await call("decode_audio", { path: t.path });
+        if (wav && this.opts.onDecoded) this.opts.onDecoded(t, wav);
         if (wav && !this._closed && this.tracks[this.idx] === t) {
           this._decoding = false;
           this.audioEl.src = this.resolve({ path: wav });
@@ -343,14 +391,17 @@ export class MusicPlayer {
       case "playpause": if (this.audioEl.paused) this.audioEl.play().catch(() => {}); else this.audioEl.pause(); this._renderStatus(); break;
       case "stop": this.close(); return;          // like the Video Player: back to the menu
       case "repeat": this.repeat = this.repeat === "off" ? "all" : (this.repeat === "all" ? "one" : "off"); this._renderStatus(); break;
-      case "shuffle": this.shuffle = !this.shuffle; this._renderStatus(); break;
+      // (the next song chosen again, by the new order)
+      case "shuffle": this.shuffle = !this.shuffle; this._renderStatus(); this._nextIdx = null; clearTimeout(this._nearT); this._nearTracks(); break;
     }
   }
   _act() { const f = this._focused(); if (!f) return; this.sfx.play("enter", 0.4); this._actId(f.id); }
   _next() {
     const n = this.tracks.length;
     // shuffle: any other song (never the one that's playing again)
-    if (this.shuffle && n > 1) { let j = Math.floor(Math.random() * (n - 1)); if (j >= this.idx) j++; this.idx = j; }
+    // (the one chosen beforehand, loaded already, see _nearTracks)
+    if (this._nextIdx != null && this._nextIdx < n && this._nextIdx !== this.idx) this.idx = this._nextIdx;
+    else if (this.shuffle && n > 1) { let j = Math.floor(Math.random() * (n - 1)); if (j >= this.idx) j++; this.idx = j; }
     else this.idx = (this.idx + 1) % n;
     this._load(true);
   }
@@ -394,6 +445,7 @@ export class MusicPlayer {
     this._closeDlg(false);
     const t = d.track;
     try { this.audioEl.pause(); this.audioEl.removeAttribute("src"); this.audioEl.load(); } catch (e) {}
+    clearTimeout(this._nearT); this._pool.clear(); this._nextIdx = null;
     try { await call("music_delete", { path: t.path }); }
     catch (e) { this.sfx.play("error", 0.4); this._load(this._wasPlaying); return; }
     if (this._closed) return;

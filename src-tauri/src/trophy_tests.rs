@@ -54,6 +54,7 @@ fn game(root: &Path, name: &str, meta: Option<serde_json::Value>) -> PathBuf {
     if let Some(m) = meta { fs::write(d.join("game.json"), m.to_string()).unwrap(); }
     d
 }
+fn off_probe(root: &Path) -> PathBuf { game(root, "OffProbe", Some(serde_json::json!({ "title": "Nothing Like It", "trophies": false }))) }
 fn gref(d: &Path, title: &str, launch: &str) -> GameRef { GameRef { folder: d.display().to_string(), title: title.into(), launch: launch.into(), stamp: String::new() } }
 fn link(at: &Path, target: &Path) { crate::medialib::write_link(at, target).unwrap(); }
 
@@ -92,10 +93,10 @@ fn permutations() {
     let with_ra = Accounts { ra_user: "u".into(), ra_key: "k".into(), ..Default::default() };
     // (the stores' name lookups: RetroAchievements knows "Battlefield" and "Other",
     // Steam's store knows "Celeste" as app 504230)
-    let ra_has = |t: &str| (t == "Battlefield" || t == "Other").then_some(77u64);
+    let ra_has = |t: &str, _: &RaHint| (t == "Battlefield" || t == "Other").then_some(77u64);
     let steam_find = |t: &str| (clean_title(t).to_lowercase() == "celeste").then(|| "504230".to_string());
-    let nl = Lookups { ra_has: &ra_has, steam_find: &steam_find };
-    let all = Lookups { ra_has: &|_| Some(77), steam_find: &|_| Some("1".into()) };
+    let nl = Lookups { ra_has: &ra_has, steam_find: &steam_find, steam_list: &|_| None };
+    let all = Lookups { ra_has: &|_, _| Some(77), steam_find: &|_| Some("1".into()), steam_list: &|_| None };
     let src = |g: &GameRef, a: &Accounts| source_in(&ctx, a, g, &nl);
     let list = |g: &GameRef, a: &Accounts| source_in(&ctx, a, g, &nl).and_then(|s| local_list(&ctx.tdir, a, &g.title, &s, false)).map(|(_, l)| l);
     let earned = |l: &Vec<Trophy>| { let mut v: Vec<String> = l.iter().filter(|t| t.earned.is_some()).map(|t| t.id.clone()).collect(); v.sort(); v };
@@ -111,10 +112,12 @@ fn permutations() {
         && earned(&l) == vec!["ACH_0", "ACH_2"], format!("{:?}", earned(&l)));
     ok("no rarity known: Bronze, and the added Platinum (not earned)", l.iter().filter(|t| !t.auto_plat).all(|t| t.grade == "B")
         && l[0].auto_plat && l[0].name == "Game One Platinum Trophy" && l[0].earned.is_none(), String::new());
-    // (an ID with no file of its own: the newest file is used)
+    // (a Steam account given with no file of its own here: never another account's; none given: the newest)
     let other = Accounts { steam_id: "76561197960265730".into(), ..Default::default() };
     let l2 = list(&g1, &other).unwrap();
-    ok("an account without its own file: the newest one on the computer", !earned(&l2).is_empty(), format!("{:?}", earned(&l2)));
+    ok("an account given without its own file: not another account's", earned(&l2).is_empty(), format!("{:?}", earned(&l2)));
+    let l3 = list(&g1, &Accounts::default()).unwrap();
+    ok("no account given: the newest one on the computer", !earned(&l3).is_empty(), format!("{:?}", earned(&l3)));
 
     // ---- 2. Recognized Steam game Steam never ran here, nothing kept: no trophies (offline)
     let g2 = gref(&game(&t, "G300", Some(serde_json::json!({ "title": "Never Ran", "store": "Steam", "steamAppId": "300" }))), "Never Ran", "");
@@ -122,11 +125,19 @@ fn permutations() {
 
     // ---- 3. Recognized Steam game with only the kept public list + an emulator file (GSE)
     w(&p("AppData/GSE Saves/200/achievements.json"), r#"{"A_SILVER":{"earned":true,"earned_time":1700000100}}"#);
-    let g3 = gref(&game(&t, "G200", Some(serde_json::json!({ "title": "Two", "store": "Steam", "steamAppId": "200" }))), "Two", "");
+    // (an emulated copy: its app ID beside it, outside Steam's libraries)
+    let ec = p("Copies/G200"); w(&ec.join("two.exe"), b"MZ"); w(&ec.join("steam_appid.txt"), "200\n");
+    let g3 = gref(&game(&t, "G200", Some(serde_json::json!({ "title": "Two", "store": "Steam", "steamAppId": "200", "sourceDir": ec }))), "Two", "");
     let l = list(&g3, &none).unwrap();
     let grade = |id: &str| l.iter().find(|t| t.id == id).map(|t| t.grade.clone()).unwrap_or_default();
     ok("grades from rarity: 55% Bronze, 12.5% Silver, 3.1% Gold", grade("A_COMMON") == "B" && grade("A_SILVER") == "S" && grade("A_GOLD") == "G", String::new());
-    ok("emulator file read without any account", earned(&l) == vec!["A_SILVER"], format!("{:?}", earned(&l)));
+    ok("an emulated copy: its emulator's file read without any account", earned(&l) == vec!["A_SILVER"], format!("{:?}", earned(&l)));
+    // (Steam's own copy of the same game: never the emulators' -- each copy its own)
+    let lib2 = p("Lib/steamapps/common/Game200"); fs::create_dir_all(&lib2).unwrap();
+    let g3s = gref(&game(&t, "G200s", Some(serde_json::json!({ "title": "Two", "store": "Steam", "steamAppId": "200", "sourceDir": lib2 }))), "Two", "");
+    ok("Steam's copy: not the emulated copy's trophies", earned(&list(&g3s, &none).unwrap()).is_empty(), format!("{:?}", earned(&list(&g3s, &none).unwrap())));
+    ok("copies told apart: Steam's, emulated, another store's", steam_copy(&[lib2.clone()]) == SteamCopy::Steam && steam_copy(&[ec.clone()]) == SteamCopy::Emu
+        && steam_copy(&[p("Celeste")]) == SteamCopy::Other && steam_copy(&[]) == SteamCopy::Steam, String::new());
 
     // ---- 4. Added by hand: an offline copy (shortcut to its program; steam_appid.txt next to it)
     let cp = p("Copies/Two"); w(&cp.join("two.exe"), b"MZ"); w(&cp.join("steam_appid.txt"), "200\n");
@@ -134,7 +145,7 @@ fn permutations() {
     let g4 = gref(&d4, "Two", "Two.xmbl");
     ok("hand-added offline copy: Steam app 200 found next to its program", matches!(src(&g4, &none), Some(Src::Steam(ref i, _)) if i == "200"), format!("{:?}", src(&g4, &none)));
     let l = list(&g4, &none).unwrap();
-    ok("the copy shares the recognized game's trophies (same key)", earned(&l) == vec!["A_SILVER"], String::new());
+    ok("an emulated copy: the emulators' files kept by its app ID", earned(&l) == vec!["A_SILVER"], String::new());
     // (also with steam_emu.ini in a subfolder)
     let cp2 = p("Copies/Emu"); w(&cp2.join("bin/game.exe"), b"MZ"); w(&cp2.join("bin/steam_emu.ini"), "[Settings]\nAppId=100\n");
     let d4b = game(&t, "Emu", None); link(&d4b.join("Emu.xmbl"), &cp2.join("bin/game.exe"));
@@ -207,12 +218,13 @@ fn permutations() {
     ok("plain game RetroAchievements doesn't know: no trophies", src(&gref(&d10, "Unknown Thing", "bf.xmbl"), &with_ra).is_none(), String::new());
 
     // ---- 10b. A copy Epic Games installed (its .egstore, no .mancpn, as Goat Simulator 3) shipping a
-    // Steam app ID too: never Steam's list (by its ID or its name); with its .mancpn, Epic's
+    // Steam app ID too: its game not known (nor to the Epic account): Steam's list by its name, as
+    // another store's copy (never an emulated one by its steam_appid.txt); with its .mancpn, Epic's
     let ed = p("Epic/Celeste"); w(&ed.join("Celeste.exe"), b"MZ"); w(&ed.join("steam_appid.txt"), b"504230");
     w(&ed.join(".egstore/99D8.manifest"), b"x");
     let de = game(&t, "CelesteEpic", None); link(&de.join("c.xmbl"), &ed.join("Celeste.exe"));
     let ge = gref(&de, "Celeste", "c.xmbl");
-    ok("Epic copy without its .mancpn: not Steam's (its steam_appid.txt, its name)", src(&ge, &with_id).is_none(), format!("{:?}", src(&ge, &with_id)));
+    ok("Epic copy without its .mancpn: Steam's list by its name, another store's copy", matches!(src(&ge, &with_id), Some(Src::Steam(ref i, ref d)) if i == "504230" && steam_copy(d) == SteamCopy::Other), format!("{:?}", src(&ge, &with_id)));
     w(&ed.join(".egstore/AB.mancpn"), br#"{"CatalogNamespace":"celns","AppName":"Celeste"}"#);
     ok("Epic copy with its .mancpn: Epic's", src(&ge, &with_id) == Some(Src::Epic("celns".into())), format!("{:?}", src(&ge, &with_id)));
 
@@ -226,11 +238,35 @@ fn permutations() {
     // (a PC recompilation named like a PS3 game played in RPCS3)
     let rc = p("Recomp"); w(&rc.join("big.exe"), b"MZ");
     let d12 = game(&t, "Big Recomp", None); link(&d12.join("Big.xmbl"), &rc.join("big.exe"));
-    ok("hand-added recompilation: the RPCS3 game with its name", src(&gref(&d12, "Big Game - Recompiled v1.2", "Big.xmbl"), &none) == Some(Src::Rpcs3(tro.clone())), String::new());
+    // (its list alone, its own: never what the RPCS3 copy won -- each copy its own)
+    let rs = src(&gref(&d12, "Big Game - Recompiled v1.2", "Big.xmbl"), &none);
+    ok("hand-added recompilation: the RPCS3 game's list with its name, its own", matches!(&rs, Some(Src::Local(l)) if l.kind == "ps3name" && l.list == tro && l.won.is_empty()), format!("{rs:?}"));
+    if let Some(Src::Local(l)) = &rs {
+        let ls = local_set(&p("cache"), l, false).unwrap_or_default();
+        ok("its list, nothing won from the RPCS3 copy", !ls.is_empty() && ls.iter().all(|t| t.earned.is_none()), format!("{}", ls.len()));
+    }
     // (a game named like a Steam game: Steam's list, won through its emulator files / the account)
     let ce = p("Celeste"); w(&ce.join("celeste.exe"), b"MZ");
     let d12b = game(&t, "Celeste", None); link(&d12b.join("c.xmbl"), &ce.join("celeste.exe"));
     ok("hand-added game known on Steam by name: Steam app", matches!(src(&gref(&d12b, "Celeste (Decrypted)", "c.xmbl"), &none), Some(Src::Steam(ref i, _)) if i == "504230"), String::new());
+    // (the log: how it was told -- By Name, which name, where --, and the source as it's written)
+    let _ = src_how_take();
+    let cs = src(&gref(&d12b, "Celeste (Decrypted)", "c.xmbl"), &none);
+    let how = src_how_take();
+    ok("the log: a game found by its name is told so", how.starts_with("By Name (Steam: \"Celeste"), how.clone());
+    ok("the log: its source as written", cs.as_ref().map(|s| src_desc(s, &gref(&d12b, "Celeste", "c.xmbl"))).unwrap_or_default().starts_with("Steam (app 504230)"),
+        cs.as_ref().map(|s| src_desc(s, &gref(&d12b, "Celeste", "c.xmbl"))).unwrap_or_default());
+    let _ = src_how_take(); let _ = src_why_take();
+    let _ = src(&gref(&off_probe(&t), "Nothing Like It", ""), &none);
+    ok("the log: why a game has none", src_why_take().contains("Trophies are Off"), String::new());
+    let lp = log_path(Path::new("/Steam/appcache/stats/UserGameStats_40071_504230.bin"));
+    ok("the log: a Steam account's file named as it is (Steam IDs are public)", lp.ends_with("UserGameStats_40071_504230.bin"), lp.clone());
+    let lg = log_path(Path::new("/Galaxy/Applications/5318/Gameplay/46988000000000/gameplay.db"));
+    ok("the log: no GOG user's ID", !lg.contains("46988") && lg.ends_with("gameplay.db"), lg.clone());
+    // (an emulated console's game: RetroAchievements' list alone -- none until its account is given --,
+    // never Steam's of its name)
+    let snes = game(&t, "CelesteSnes", Some(serde_json::json!({ "title": "Celeste", "console": "SNES", "emuGame": "x.sfc" })));
+    ok("an emulated console's game without RetroAchievements: none, not Steam's by name", src(&gref(&snes, "Celeste", ""), &none).is_none(), String::new());
     ok("titles cleaned for matching", clean_title("Big Game - Recompiled v1.2 [PC]") == "Big Game" && clean_title("Celeste (Decrypted)") == "Celeste", clean_title("Big Game - Recompiled v1.2 [PC]"));
 
     // ---- 13. Game Settings > Trophies Off: no trophies, whatever the source
@@ -244,7 +280,7 @@ fn permutations() {
     let after = TrophySet { trophies: list(&g3, &none).unwrap(), ..Default::default() };
     let won: Vec<String> = newly_won(&before, &after).iter().map(|t| t.id.clone()).collect();
     ok("new trophies in order, the added Platinum last", won == vec!["A_COMMON", "A_GOLD", "__platinum"], format!("{won:?}"));
-    let st = stamp_of_files(&with_id, &Src::Steam("200".into(), vec![]));
+    let st = stamp_of_files(&with_id, &Src::Steam("200".into(), vec![ec.clone()]));
     ok("the watched files include the emulator file", st.iter().any(|f| f.ends_with("GSE Saves/200/achievements.json") || f.ends_with("GSE Saves\\200\\achievements.json")), format!("{st:?}"));
     ok("PS3: TROPUSR.DAT is watched", stamp_of_files(&none, &Src::Rpcs3(tro.clone())) == vec![tro.join("TROPUSR.DAT")], String::new());
 
@@ -272,7 +308,7 @@ fn sudden_changes_and_winning() {
     w(&stats.join("UserGameStats_101_100.bin"), steam_user_bin(&[0]));
     let ctx = Ctx { tdir: p("cache"), sources: p("game_sources.json") };
     let acc = Accounts { steam_id: me.into(), ..Default::default() };
-    let nl = Lookups { ra_has: &|_| None, steam_find: &|_| None };
+    let nl = Lookups { ra_has: &|_, _| None, steam_find: &|_| None, steam_list: &|_| None };
     let lib = p("Lib/steamapps/common/Game100"); fs::create_dir_all(&lib).unwrap();
     let gdir = game(&t, "G100", Some(serde_json::json!({ "title": "Game One", "store": "Steam", "steamAppId": "100", "sourceDir": lib })));
     let g = gref(&gdir, "Game One", "steam://rungameid/100");
@@ -319,7 +355,8 @@ fn sudden_changes_and_winning() {
 
     // ---- a kept public list damaged or deleted
     w(&ctx.tdir.join("schemas/steam_200.json"), "{ not json");
-    let g2 = gref(&game(&t, "G200", Some(serde_json::json!({ "title": "Two", "store": "Steam", "steamAppId": "200" }))), "Two", "");
+    let ec = p("Copies/G200"); w(&ec.join("two.exe"), b"MZ"); w(&ec.join("steam_appid.txt"), "200\n");
+    let g2 = gref(&game(&t, "G200", Some(serde_json::json!({ "title": "Two", "store": "Steam", "steamAppId": "200", "sourceDir": ec }))), "Two", "");
     let read2 = || source_in(&ctx, &acc, &g2, &nl).and_then(|s| local_list(&ctx.tdir, &acc, &g2.title, &s, false)).map(|(_, l)| l);
     assert!(read2().is_none(), "a damaged kept list is no list");
     w(&ctx.tdir.join("schemas/steam_200.json"), serde_json::json!({ "response": { "achievements": [
@@ -379,7 +416,7 @@ fn every_steam_emulator() {
     let ctx = Ctx { tdir: p("cache"), sources: p("game_sources.json") };
     // (a Steam ID and a key: Steam could be asked, but isn't for these)
     let acc = Accounts { steam_id: "76561197960265829".into(), steam_key: "k".into(), ..Default::default() };
-    let nl = Lookups { ra_has: &|_| None, steam_find: &|_| None };
+    let nl = Lookups { ra_has: &|_, _| None, steam_find: &|_| None, steam_list: &|_| None };
     let (t1, t2) = (1_700_000_001i64, 1_700_000_002i64);
     let json = |b: bool| format!(r#"{{"A":{{"earned":true,"earned_time":{t1}}},"B":{{"earned":{b},"earned_time":{}}}}}"#, if b { t2 } else { 0 });
     let sect = |b: bool| format!("[A]\nAchieved=1\nUnlockTime={t1}\n[B]\nAchieved={}\nUnlockTime={}\n", b as u8, if b { t2 } else { 0 });
@@ -434,7 +471,7 @@ fn every_steam_emulator() {
         if id != em.id { fails.push(format!("{}: app ID {id}, not {}", em.name, em.id)); continue; }
         let files = steam_stamp_files(&acc, &id, &dirs);
         if !files.iter().any(|f| f == &save) { fails.push(format!("{}: its file isn't found ({files:?})", em.name)); continue; }
-        if asks_stores(&acc, src.as_ref().unwrap()) { fails.push(format!("{}: Steam would be asked", em.name)); }
+        if asks_stores(&acc, &g, src.as_ref().unwrap()) { fails.push(format!("{}: Steam would be asked", em.name)); }
         let won = || { let l = local_list(&ctx.tdir, &acc, em.name, src.as_ref().unwrap(), false).map(|(_, l)| l).unwrap_or_default();
             let mut v: Vec<(String, Option<i64>)> = l.iter().filter(|t| t.earned.is_some() && !t.auto_plat).map(|t| (t.id.clone(), t.earned)).collect(); v.sort(); v };
         let a = won();
@@ -475,10 +512,157 @@ fn a_disc_image_played_in_another_rpcs3() {
         "ps3Key": iso.display().to_string().replace('\\', "/"), "sourceDir": iso.display().to_string(), "launch": "Minecraft.xmbl" })));
     link(&gd.join("Minecraft.xmbl"), &used.join("rpcs3.exe"));
     let g = gref(&gd, "Minecraft: PlayStation®3 Edition", "Minecraft.xmbl");
-    let nl = Lookups { ra_has: &|_| None, steam_find: &|_| None };
+    let nl = Lookups { ra_has: &|_, _| None, steam_find: &|_| None, steam_list: &|_| None };
     let src = source_in(&ctx, &Accounts::default(), &g, &nl);
     assert_eq!(src, Some(Src::Rpcs3(tro.clone())), "the shortcut's RPCS3's trophy folder");
     let l = local_list(&ctx.tdir, &Accounts::default(), &g.title, src.as_ref().unwrap(), false).map(|(_, l)| l).unwrap();
     assert!(l.iter().any(|t| t.name == "Taking Inventory" && t.earned.is_some()));
     let _ = fs::remove_dir_all(&t);
+}
+
+#[test]
+fn each_copy_its_own_trophies() {
+    let t = std::env::temp_dir().join(format!("maxmb_tcopies_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t);
+    // ---- the stores' emulators in a copy's folders (or just under them)
+    let d = |n: &str| t.join(n);
+    w(&d("Goldberg/steam_settings/steam_appid.txt"), "10");
+    w(&d("Codex/bin/steam_emu.ini"), "[Settings]\nAppId=10\n");
+    w(&d("Cream/cream_api.ini"), "[config]\nappid=10\n");
+    w(&d("EpicEmu/nepice_settings/NemirtingasEpicEmu.json"), "{}");
+    w(&d("GogEmu/UniverseLAN.ini"), "");
+    w(&d("Plain/game.exe"), b"MZ");
+    assert!(copy_has_emu("steam", &[d("Goldberg")]) && copy_has_emu("steam", &[d("Codex")]), "Steam emulators");
+    assert!(!copy_has_emu("steam", &[d("Cream")]), "CreamAPI unlocks in Steam itself: Steam's");
+    assert!(copy_has_emu("epic", &[d("EpicEmu")]) && copy_has_emu("gog", &[d("GogEmu")]), "Epic's and GOG's emulators");
+    assert!(!copy_has_emu("epic", &[d("Plain")]) && !copy_has_emu("gog", &[d("Plain")]) && !copy_has_emu("steam", &[d("Plain")]));
+    // ---- a record all copies shared before: each copy's own now
+    let rec = d("earned"); fs::create_dir_all(&rec).unwrap();
+    let save = |key: &str, folders: &[&str], won: &[(&str, &str)]| {
+        let r = Record { key: key.into(), title: "G".into(), folders: folders.iter().map(|s| s.to_string()).collect(), own: false,
+            won: won.iter().map(|(k, by)| (k.to_string(), Won { t: 1, by: by.to_string() })).collect() };
+        record_save(&rec.join(format!("{}.json", fnv(key))), &r);
+    };
+    let load = |key: &str| record_load(&rec.join(format!("{}.json", fnv(key))));
+    // (Steam's copy and an emulated one shared steam:10: the emulated one leaves it, Steam's keeps only the account's)
+    save("steam:10", &["steamcopy", "emucopy"], &[("A", "steam:1"), ("B", "")]);
+    record_split_in(&rec, "emucopy", "steam:10", "steamemu:10");
+    let r = load("steam:10").unwrap();
+    assert!(r.own && r.folders == vec!["steamcopy"] && r.won.keys().collect::<Vec<_>>() == vec!["A"], "{r:?}");
+    record_split_in(&rec, "steamcopy", "steam:10", "steam:10");
+    assert_eq!(load("steam:10").unwrap().won.len(), 1, "split once");
+    // (kept by one copy alone: its own, as it was)
+    save("epic:ns", &["epiccopy"], &[("X", "epic:1")]);
+    record_split_in(&rec, "epiccopy", "epic:ns", "epic:ns");
+    assert!(load("epic:ns").map(|r| r.own && r.won.len() == 1).unwrap_or(false));
+    // (an emulated copy alone in the game's record: the record goes, its own starts from its files)
+    save("gog:7", &["gogemu"], &[("Y", "")]);
+    record_split_in(&rec, "gogemu", "gog:7", "gogemu:7");
+    assert!(load("gog:7").is_none());
+    let _ = fs::remove_dir_all(&t);
+}
+
+#[test]
+fn an_accounts_trophies_kept_until_another_is_given() {
+    // (its information erased: kept as last seen; given again: kept; another account: dropped)
+    let none = Accounts::default();
+    let ra = Accounts { ra_user: "Maxi".into(), ra_key: "k".into(), ..Default::default() };
+    let other = Accounts { ra_user: "Someone".into(), ra_key: "k".into(), ..Default::default() };
+    assert!(acct_still(&none, "ra:maxi") && acct_still(&ra, "ra:maxi") && !acct_still(&other, "ra:maxi"));
+    let gog = Accounts { gog_user_id: "46988".into(), ..Default::default() };
+    assert!(acct_still(&none, "gog:46988") && acct_still(&gog, "gog:46988") && !acct_still(&gog, "gog:51234"));
+    assert!(acct_still(&none, "epic:abc") && !acct_still(&Accounts { epic_id: "def".into(), ..Default::default() }, "epic:abc"));
+    // (what this computer's files showed: always kept)
+    assert!(acct_still(&other, ""));
+    let mut r = Record { won: [("A".to_string(), Won { t: 5, by: "ra:maxi".into() })].into_iter().collect(), ..Default::default() };
+    let mut l = vec![Trophy { id: "A".into(), ..Default::default() }];
+    record_apply(&mut r, &none, "ra", &HashSet::new(), &mut l);
+    assert_eq!(l[0].earned, Some(5), "the RetroAchievements account erased: still won");
+    let mut l = vec![Trophy { id: "A".into(), ..Default::default() }];
+    record_apply(&mut r, &other, "ra", &HashSet::new(), &mut l);
+    assert_eq!(l[0].earned, None, "another account: its own");
+}
+
+/// A PSP (PS2, PS1) game found by its own files has a Title ID of its own (ULUS10160): never taken
+/// for a PS3 game's -- given the only RPCS3 game's list, Uncharted 2's, with its trophies won.
+#[test]
+fn psp_title_id_isnt_a_ps3_game() {
+    let _g = ENV_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+    let t = std::env::temp_dir().join(format!("maxmb_tpsp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t);
+    // an RPCS3 Game Recognition knows, with one game's trophies in it
+    let rp = t.join("RPCS3");
+    w(&rp.join("rpcs3.exe"), b"MZ");
+    w(&rp.join("dev_hdd0/home/00000001/trophy/NPWR00462_00/TROPCONF.SFM"), "<title-name>Uncharted 2: Among Thieves</title-name>");
+    w(&rp.join("dev_hdd0/game/x.txt"), b"");
+    let ctx = Ctx { tdir: t.join("cache"), sources: t.join("game_sources.json") };
+    w(&ctx.sources, serde_json::json!({ "C:/Games": { "rpcs3": rp.join("rpcs3.exe") } }).to_string());
+    let nl = Lookups { ra_has: &|_, _| None, steam_find: &|_| None, steam_list: &|_| None };
+    let acc = Accounts::default();
+    // (the PS3 game's own key would find it: a PS3 Title ID still counts as one)
+    assert!(ps3_title_id(&serde_json::json!({ "titleId": "BCUS98123" })) && ps3_title_id(&serde_json::json!({ "titleId": "npia00010" }))
+        && ps3_title_id(&serde_json::json!({ "titleId": "NPUB30001" })), "PS3 Title IDs");
+    assert!(!ps3_title_id(&serde_json::json!({ "titleId": "ULUS10160" })) && !ps3_title_id(&serde_json::json!({ "titleId": "NPUH10001" }))
+        && !ps3_title_id(&serde_json::json!({ "titleId": "SLUS21590" })) && !ps3_title_id(&serde_json::json!({ "titleId": "CUSA00001" })), "not PS3 Title IDs");
+    let psp = game(&t, "VCS", Some(serde_json::json!({ "title": "Grand Theft Auto: Vice City Stories", "console": "PS2", "titleId": "ULUS10160",
+        "emuGame": t.join("PSP/GAME/vcs.iso"), "launch": "vcs.lnk" })));
+    let s = source_in(&ctx, &acc, &gref(&psp, "Grand Theft Auto: Vice City Stories", "vcs.lnk"), &nl);
+    assert!(!matches!(s, Some(Src::Rpcs3(_))), "a PSP game: not the RPCS3 game's list ({s:?})");
+    // (a PS3 game with no key of its own, named otherwise: still the only RPCS3 game's, as before)
+    let ps3 = game(&t, "U2", Some(serde_json::json!({ "title": "Uncharted 2: El Reino de los Ladrones", "console": "PS3", "titleId": "BCUS98123", "launch": "u2.lnk" })));
+    let s = source_in(&ctx, &acc, &gref(&ps3, "Uncharted 2: El Reino de los Ladrones", "u2.lnk"), &nl);
+    assert!(matches!(s, Some(Src::Rpcs3(_))), "a PS3 game: RPCS3's ({s:?})");
+    let _ = fs::remove_dir_all(&t);
+}
+
+#[test]
+fn ra_looks_by_the_console_the_game_was_recognized_as() {
+    let user: RaList = vec![(10, "Grand Theft Auto: Vice City Stories".into(), 21), (11, "Crash Bandicoot".into(), 12)];
+    let psp: RaList = vec![(20, "Grand Theft Auto: Vice City Stories".into(), 41), (21, "Daxter".into(), 41)];
+    let lists = |c: u32| (c == 41).then(|| psp.clone());
+    let sure = RaHint { sure: Some(41), label: Some(41) };
+    // recognized as PSP: the PSP game, never the PS2 one played on the account
+    assert_eq!(ra_pick("Grand Theft Auto: Vice City Stories", &sure, &user, &lists), Some(20));
+    // not played on the account yet: found in its console's list (shown with nothing won)
+    assert_eq!(ra_pick("Daxter", &sure, &user, &lists), Some(21));
+    assert_eq!(ra_pick("Crash Bandicoot", &sure, &user, &lists), None, "another console's game isn't taken");
+    // labelled by hand: one played on the account first, whatever its console; else the label's list
+    let label = RaHint { sure: None, label: Some(41) };
+    assert_eq!(ra_pick("Grand Theft Auto: Vice City Stories", &label, &user, &lists), Some(10));
+    assert_eq!(ra_pick("Daxter", &label, &user, &lists), Some(21));
+    assert_eq!(ra_pick("Daxter", &RaHint::default(), &user, &lists), None);
+    // RetroAchievements not answering for the console's list: nothing
+    assert_eq!(ra_pick("Daxter", &sure, &user, &|_| None), None);
+}
+
+#[test]
+fn ra_hint_from_the_emulator_shortcut() {
+    let t = std::env::temp_dir().join(format!("xmb_rahint_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&t); fs::create_dir_all(&t).unwrap();
+    crate::gamesrc::write_lnk(&t.join("g.lnk"), Path::new(r"C:\Emu\PPSSPP\PPSSPPWindows64.exe"), "game.iso", Path::new(r"C:\Emu\PPSSPP"), None, "g").unwrap();
+    let h = ra_hint(&serde_json::json!({ "console": "PSP" }), &t, "g.lnk");
+    assert_eq!((h.sure, h.label), (Some(41), Some(41)), "PPSSPP's PSP game: sure");
+    let h = ra_hint(&serde_json::json!({ "console": "PS2" }), &t, "g.lnk");
+    assert_eq!((h.sure, h.label), (None, Some(21)), "labelled PS2 by hand: only the label");
+    let h = ra_hint(&serde_json::json!({ "console": "SNES" }), &t, "missing.lnk");
+    assert_eq!((h.sure, h.label), (None, Some(3)));
+    let _ = fs::remove_dir_all(&t);
+}
+
+#[test]
+fn ra_subsets_are_add_ons_after_the_game() {
+    assert!(ra_is_subset("Crash Bandicoot", "Crash Bandicoot [Subset - Hard Mode]"));
+    assert!(ra_is_subset("crash bandicoot", "Crash Bandicoot  [Subset - Bonus]"));
+    assert!(!ra_is_subset("Crash Bandicoot", "Crash Bandicoot 2: Cortex Strikes Back"));
+    assert!(!ra_is_subset("Crash Bandicoot", "Crash Bandicoot"));
+    assert!(!ra_is_subset("", "[Subset - X]"));
+    let game = serde_json::json!({ "NumDistinctPlayers": 10, "Achievements": {
+        "5": { "ID": 5, "Title": "B", "DisplayOrder": 2, "NumAwarded": 5 },
+        "4": { "ID": 4, "Title": "A", "DisplayOrder": 1, "NumAwarded": 9, "DateEarned": "2024-01-31 18:05:09" } } });
+    let sub = serde_json::json!({ "NumDistinctPlayers": 2, "Achievements": { "1": { "ID": 1, "Title": "Hard", "DisplayOrder": 0, "NumAwarded": 1 } } });
+    let mut l = ra_achievements(&game, 0); l.extend(ra_achievements(&sub, 1));
+    l.sort_by_key(|(o, t)| (*o, t.id.parse::<u64>().unwrap_or(0)));
+    let l: Vec<Trophy> = l.into_iter().map(|(_, t)| t).collect();
+    assert_eq!(l.iter().map(|t| (t.id.as_str(), t.addon)).collect::<Vec<_>>(), vec![("4", false), ("5", false), ("1", true)], "the game's own first, its subset's after: add-ons");
+    assert!(l[0].earned.is_some() && l[2].earned.is_none());
 }

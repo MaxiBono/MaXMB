@@ -5,7 +5,7 @@ use super::*;
 // ============================================================ Account Games
 
 /// A game of one of the user's accounts (Steam, RetroAchievements, Epic Games,
-/// GOG) that isn't in the system: listed in Trophy Collection like the
+/// GOG), or one Ubisoft Connect or the EA app has records of here, that isn't in the system: listed in Trophy Collection like the
 /// system's games (Account Management > Account Games turns each On or Off).
 /// Its "folder" is "acct:<store>:<id>".
 #[derive(Serialize, Deserialize, Clone, Default, Debug, PartialEq)]
@@ -30,16 +30,25 @@ pub fn is_acct(folder: &str) -> bool { folder.starts_with("acct:") }
 pub(super) fn acct_parts(folder: &str) -> Option<(&str, &str)> { folder.strip_prefix("acct:")?.split_once(':') }
 pub(super) fn acct_file(app: &AppHandle, user: &str) -> PathBuf { crate::paths::trophies_dir(app).join("accounts").join(format!("{}.json", safe(user))) }
 pub(super) fn acct_off_file(app: &AppHandle, user: &str) -> PathBuf { crate::paths::trophies_dir(app).join("accounts").join(format!("{}_off.json", safe(user))) }
-#[derive(Serialize, Deserialize, Default)]
+#[derive(Serialize, Deserialize, Default, Clone)]
 #[serde(default)]
 pub(super) struct AcctList { pub(super) at: i64, pub(super) who: String, pub(super) games: Vec<AcctGame> }
 pub(super) static ACCT_LOCK: Mutex<()> = Mutex::new(());
 pub(super) fn acct_load(app: &AppHandle, user: &str) -> AcctList {
-    let mut l: AcctList = fs::read_to_string(acct_file(app, user)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
-    let off: HashSet<String> = fs::read_to_string(acct_off_file(app, user)).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    // (kept in memory: read from disk again only when either file's size or date changed, or one
+    // is new or gone)
+    let (f, fo) = (acct_file(app, user), acct_off_file(app, user));
+    let key = (exophase::file_stamp(&f), exophase::file_stamp(&fo));
+    if let Some(l) = ACCT_FILES.lock().unwrap_or_else(|e| e.into_inner()).as_ref().and_then(|m| m.get(&f)).filter(|(k, _)| *k == key).map(|(_, l)| l.clone()) { return l; }
+    let mut l: AcctList = fs::read_to_string(&f).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
+    let off: HashSet<String> = fs::read_to_string(&fo).ok().and_then(|t| serde_json::from_str(&t).ok()).unwrap_or_default();
     for g in l.games.iter_mut() { g.on = !off.contains(&g.folder); }
+    ACCT_FILES.lock().unwrap_or_else(|e| e.into_inner()).get_or_insert_with(HashMap::new).insert(f, (key, l.clone()));
     l
 }
+type FileKey = Option<(u64, std::time::SystemTime)>;
+/// The accounts' games files read (by file: both files' size and date when read, the list).
+static ACCT_FILES: Mutex<Option<HashMap<PathBuf, ((FileKey, FileKey), AcctList)>>> = Mutex::new(None);
 pub(super) fn acct_save(app: &AppHandle, user: &str, l: &AcctList) {
     let f = acct_file(app, user);
     let _ = fs::create_dir_all(f.parent().unwrap());
@@ -230,20 +239,28 @@ pub(super) fn gog_stats(name: &str, auth: &[String]) -> Option<Vec<AcctGame>> {
 /// The account games read again from the stores (at most every 10 minutes, or
 /// when the accounts changed); offline or a store not answering: what was kept.
 pub(super) fn acct_refresh(app: &AppHandle, user: &str, acc: &Accounts, online: bool) -> AcctList {
+    let who = acct_who(acc);
+    // (the stores asked first, without holding the list: the games read meanwhile -- the sync reads the
+    // system's games and the kept account games while the accounts are asked -- aren't held up)
+    let peek = acct_load(app, user);
+    let fetched = (online && (peek.who != who || now() - peek.at >= STORES_EVERY)).then(|| {
+        let asked = |s: &str, f: &dyn Fn() -> Option<Vec<AcctGame>>| { let _c = net::context(&format!("account games: {s} account")); f() };
+        [("steam", asked("Steam", &|| steam_owned(acc))), ("ra", asked("RetroAchievements", &|| ra_owned(acc))),
+         ("epic", asked("Epic Games", &|| epic_owned(app, user, acc))), ("gog", asked("GOG", &|| gog_owned(app, user, acc)))]
+    });
     let _l = ACCT_LOCK.lock().unwrap_or_else(|e| e.into_inner());
     let mut l = acct_load(app, user);
-    let who = acct_who(acc);
     if l.who != who {
         // (accounts changed: the games of an account no longer connected go)
-        let keep = |s: &str| match s { "steam" => !acc.steam_id.is_empty(), "ra" => !acc.ra_key.is_empty(), "epic" => !acc.epic_id.is_empty(),
-            "gog" => !acc.gog_public.is_empty() || !acc.gog_name.is_empty(), _ => false };
-        l.games.retain(|g| keep(&g.store));
+        l.games.retain(|g| keep_store(acc, &g.store));
     }
-    if online && (l.who != who || now() - l.at >= STORES_EVERY) {
+    if let Some(lists) = fetched {
         let (mut got, mut failed) = (0, false);
-        for (store, list) in [("steam", steam_owned(acc)), ("ra", ra_owned(acc)), ("epic", epic_owned(app, user, acc)), ("gog", gog_owned(app, user, acc))] {
+        for (store, list) in lists {
             // (a store not answering: its games as they were)
-            let Some(list) = list else { failed = true; continue };
+            let Some(list) = list else {
+                if keep_store(acc, store) { crate::log::line("WARN", "trophies", &format!("account games: the {store} account's games couldn't be read (see the lines above): kept as they were")); }
+                failed = true; continue };
             got += 1;
             let old: HashMap<String, AcctGame> = l.games.iter().filter(|g| g.store == store).map(|g| (g.folder.clone(), g.clone())).collect();
             l.games.retain(|g| g.store != store);
@@ -259,6 +276,11 @@ pub(super) fn acct_refresh(app: &AppHandle, user: &str, acc: &Accounts, online: 
         crate::log::line("INFO", "trophies", &format!("account games: {} ({})", l.games.len(),
             ["steam", "ra", "epic", "gog"].iter().map(|s| format!("{s} {}", l.games.iter().filter(|g| &g.store == s).count())).collect::<Vec<_>>().join(", ")));
     }
+    // (only the accounts' stores: Steam, RetroAchievements, Epic Games, GOG -- the games other
+    // launchers' records gave before (Ubisoft Connect, the EA app) go)
+    let n = l.games.len();
+    l.games.retain(|g| matches!(g.store.as_str(), "steam" | "ra" | "epic" | "gog"));
+    if l.games.len() != n { acct_save(app, user, &l); }
     acct_load_off(app, user, &mut l);
     l
 }
@@ -268,36 +290,77 @@ pub(super) fn acct_load_off(app: &AppHandle, user: &str, l: &mut AcctList) {
 }
 /// The account games that are in the system already (the same store's game, or
 /// one with its name): left out (the system's copy has them).
+/// Whether an account of a store is given (its games are listed).
+fn keep_store(acc: &Accounts, s: &str) -> bool {
+    match s { "steam" => !acc.steam_id.is_empty(), "ra" => !acc.ra_key.is_empty(), "epic" => !acc.epic_id.is_empty(),
+        "gog" => !acc.gog_public.is_empty() || !acc.gog_name.is_empty(), _ => false }
+}
 pub(super) fn acct_in_system(app: &AppHandle, user: &str, acc: &Accounts, games: &[GameRef], list: &[AcctGame]) -> HashSet<String> {
+    // (only the store's own copy takes the account's game's place: an emulated copy, or another store's
+    // copy with its list, has its own trophies -- each copy its own --, the account's game stays)
     let mut ids: HashSet<String> = HashSet::new();
+    let mut titles: Vec<String> = Vec::new();
     for g in games.iter().filter(|g| !is_acct(&g.folder)) {
         let known = STATE.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|s| s.user == user).and_then(|s| s.srcs.get(&g.folder).cloned())
             .or_else(|| src_kept(app, user, &g.folder, &game_stamp(g), acc));
-        match known.flatten() {
-            Some(Src::Steam(id, _)) => { ids.insert(format!("acct:steam:{id}")); }
-            Some(Src::Epic(ns)) => { ids.insert(format!("acct:epic:{ns}")); }
-            Some(Src::Gog(id, _)) => { ids.insert(format!("acct:gog:{id}")); }
+        match known {
+            Some(Some(Src::Steam(id, dirs))) => { if steam_copy(&dirs) == SteamCopy::Steam { ids.insert(format!("acct:steam:{id}")); } }
+            Some(Some(Src::Epic(ns))) => { if !copy_has_emu("epic", &copy_dirs(g)) { ids.insert(format!("acct:epic:{ns}")); } }
+            Some(Some(Src::Gog(id, dirs))) => { if !copy_has_emu("gog", &dirs) { ids.insert(format!("acct:gog:{id}")); } }
+            // (a game played here that RetroAchievements knows: the account's game is this one)
+            Some(Some(Src::RaGame(id))) => { ids.insert(format!("acct:ra:{id}")); }
+            // (a game whose source isn't known yet: by its name, until it is)
+            None => titles.push(g.title.clone()),
             _ => {}
         }
     }
-    let titles: Vec<String> = games.iter().filter(|g| !is_acct(&g.folder)).map(|g| g.title.clone()).collect();
     list.iter().filter(|a| ids.contains(&a.folder) || titles.iter().any(|t| crate::gameart::likeness(t, &a.title) >= 0.92)).map(|a| a.folder.clone()).collect()
 }
 /// The system's games and the account games to read (On, not in the system,
 /// not known to have no trophies), as the sync reads them.
 pub(super) fn with_acct(app: &AppHandle, user: &str, acc: &Accounts, games: Vec<GameRef>, online: Option<bool>) -> Vec<GameRef> {
+    // (as kept -- None --: from memory while nothing it's made of changed: the system's games, the
+    // account games' list and On / Off, the accounts, the games' sources as known; Trophy Collection's
+    // check then takes no time for it)
+    if online.is_none() {
+        let key = acct_refs_key(app, user, acc, &games);
+        if let Some(v) = ACCT_REFS.lock().unwrap_or_else(|e| e.into_inner()).as_ref().filter(|(k, _)| *k == key).map(|(_, v)| v.clone()) { return v; }
+    }
     let l = match online { Some(o) => acct_refresh(app, user, acc, o), None => { let mut l = acct_load(app, user); acct_load_off(app, user, &mut l); l } };
     let inside = acct_in_system(app, user, acc, &games, &l.games);
-    let mut games = games;
+    let mut out = games.clone();
     for a in l.games.iter().filter(|a| a.on && a.has != Some(false) && !inside.contains(&a.folder)) {
-        games.push(GameRef { folder: a.folder.clone(), title: a.title.clone(), launch: String::new(), stamp: a.stamp.clone() });
+        out.push(GameRef { folder: a.folder.clone(), title: a.title.clone(), launch: String::new(), stamp: a.stamp.clone() });
     }
-    games
+    let key = acct_refs_key(app, user, acc, &games);
+    *ACCT_REFS.lock().unwrap_or_else(|e| e.into_inner()) = Some((key, out.clone()));
+    out
+}
+/// The last list of games with the account games (with_acct), and what it was made of.
+static ACCT_REFS: Mutex<Option<(u64, Vec<GameRef>)>> = Mutex::new(None);
+fn acct_refs_key(app: &AppHandle, user: &str, acc: &Accounts, games: &[GameRef]) -> u64 {
+    use std::hash::{Hash, Hasher};
+    let mut h = std::collections::hash_map::DefaultHasher::new();
+    user.hash(&mut h);
+    acct_who(acc).hash(&mut h);
+    for f in [acct_file(app, user), acct_off_file(app, user)] {
+        let m = fs::metadata(&f).ok();
+        m.as_ref().map(|m| m.len()).hash(&mut h);
+        m.and_then(|m| m.modified().ok()).hash(&mut h);
+    }
+    let st = STATE.lock().unwrap_or_else(|e| e.into_inner());
+    let srcs = st.as_ref().filter(|s| s.user == user).map(|s| &s.srcs);
+    for g in games {
+        (&g.folder, &g.title, &g.stamp).hash(&mut h);
+        format!("{:?}", srcs.and_then(|m| m.get(&g.folder))).hash(&mut h);
+    }
+    h.finish()
 }
 /// An account game's source.
 pub(super) fn acct_src(folder: &str) -> Option<Src> {
     let (store, id) = acct_parts(folder)?;
-    Some(match store { "steam" => Src::Steam(id.into(), vec![]), "epic" => Src::Epic(id.into()), "gog" => Src::Gog(id.into(), vec![]), "ra" => Src::Ra, _ => return None })
+    Some(match store { "steam" => Src::Steam(id.into(), vec![]), "epic" => Src::Epic(id.into()), "gog" => Src::Gog(id.into(), vec![]), "ra" => Src::Ra,
+        _ => return None })
 }
 /// After an account game was read: known to have trophies or not (one without isn't listed).
 pub(super) fn acct_mark(app: &AppHandle, user: &str, folder: &str, has: bool) {
@@ -376,6 +439,7 @@ pub(super) fn acct_art(app: &AppHandle, user: &str, folder: &str) -> String {
         if ask || have.is_none() {
             let (app, user, folder, id, have2) = (app.clone(), user.to_string(), folder.to_string(), id.clone(), have.clone());
             let got = run(Box::new(move || {
+                let _c = net::context(&format!("account game picture: {folder} (Steam app {id})"));
                 for (f, p) in files.iter().zip(STEAM_ICON_PICS) {
                     if have2.as_deref() == Some(f.display().to_string().as_str()) { return None; }
                     let _ = fs::create_dir_all(f.parent().unwrap());
@@ -396,6 +460,7 @@ pub(super) fn acct_art(app: &AppHandle, user: &str, folder: &str) -> String {
     let unknown = steam.is_none();
     if have.is_none() || unknown {
         let got = run(Box::new(move || {
+            let _c = net::context(&format!("account game picture: {title}"));
             if unknown && net::online() {
                 if let Some(id) = steam_by_name(&crate::paths::trophies_dir(&app2), &title, true) {
                     for (h, p) in steam_icon_files(&app2, &id).into_iter().zip(STEAM_ICON_PICS) {
@@ -433,7 +498,9 @@ pub(super) fn acct_icon(app: &AppHandle, user: &str, folder: &str) -> String {
     if let Some((f, url)) = store_pic { want.push((f, Box::new(move |f: &Path| net::download(&url, f)))); }
     if let Some((f, _)) = want.iter().find(|(f, _)| f.is_file()) { return f.display().to_string(); }
     if want.is_empty() || !net::online() { return String::new(); }
+    let what = format!("account game icon: {}", g.title);
     let job = move || -> Option<String> {
+        let _c = net::context(&what);
         for (f, fetch) in want {
             let _ = fs::create_dir_all(f.parent().unwrap_or(Path::new(".")));
             if icon_fetch_once(&f, || fetch(&f)) { return Some(f.display().to_string()); }

@@ -87,7 +87,7 @@ pub fn game_at(dir: &Path) -> Option<Ps3Game> {
 // ----------------------------------------------------------- disc images ----
 // A PS3 disc image (.iso) RPCS3 loads as it is: its PARAM.SFO and the files the
 // app uses (its pictures, preview, music and trophy list) are copied out of it
-// once into the app's own cache (content\data\cache\ps3iso\<the image's mark>\PS3_GAME),
+// once into the app's own cache (content\Data\cache\ps3iso\<the image's mark>\PS3_GAME),
 // the game's "content" from then on; the image itself is never changed.
 
 static ISO_CACHE: std::sync::Mutex<Option<PathBuf>> = std::sync::Mutex::new(None);
@@ -169,17 +169,34 @@ pub fn is_rpcs3(exe: &Path) -> bool {
     says || exe.file_name().map(|n| n.to_string_lossy().eq_ignore_ascii_case("rpcs3.exe")).unwrap_or(false)
 }
 
-/// RPCS3's program in this folder (or one folder down).
+/// Whether an RPCS3 has what it needs to start next to it: its Qt files (the
+/// platforms\qwindows.dll plugin and Qt's own library). Without them RPCS3 can't
+/// open ("no Qt platform plugin could be initialized"): a lone rpcs3.exe copied
+/// elsewhere, an old copy, an update cut short.
+pub fn rpcs3_complete(exe: &Path) -> bool {
+    let Some(d) = exe.parent() else { return false };
+    let plugin = child_ci(d, "platforms").and_then(|p| child_ci(&p, "qwindows.dll")).is_some();
+    let qt = fs::read_dir(d).into_iter().flatten().flatten().any(|e| {
+        let n = e.file_name().to_string_lossy().to_lowercase();
+        n.starts_with("qt") && n.ends_with("core.dll")
+    });
+    plugin && qt
+}
+
+/// RPCS3's program in this folder (or one folder down); a complete one (rpcs3_complete)
+/// before one without its Qt files.
 pub fn find_rpcs3(dir: &Path) -> Option<PathBuf> {
     let exes = |d: &Path| -> Vec<PathBuf> {
-        fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())
-            .filter(|p| p.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false)).collect()
+        let mut v: Vec<PathBuf> = fs::read_dir(d).into_iter().flatten().flatten().map(|e| e.path())
+            .filter(|p| p.is_file() && p.extension().map(|x| x.eq_ignore_ascii_case("exe")).unwrap_or(false)).collect();
+        v.sort(); v
     };
-    if let Some(e) = exes(dir).into_iter().find(|p| is_rpcs3(p)) { return Some(e); }
-    for sub in fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()) {
-        if let Some(e) = exes(&sub).into_iter().find(|p| is_rpcs3(p)) { return Some(e); }
-    }
-    None
+    let mut found: Vec<PathBuf> = exes(dir).into_iter().filter(|p| is_rpcs3(p)).collect();
+    if found.iter().any(|p| rpcs3_complete(p)) { return found.into_iter().find(|p| rpcs3_complete(p)); }
+    let mut subs: Vec<PathBuf> = fs::read_dir(dir).into_iter().flatten().flatten().map(|e| e.path()).filter(|p| p.is_dir()).collect();
+    subs.sort();
+    for sub in subs { found.extend(exes(&sub).into_iter().filter(|p| is_rpcs3(p))); }
+    found.iter().find(|p| rpcs3_complete(p)).cloned().or_else(|| found.into_iter().next())
 }
 
 /// Where an RPCS3 install keeps one of its folders (its Virtual File System settings,
@@ -298,7 +315,7 @@ fn run_ok(mut c: Command, out: &Path) -> bool {
     good
 }
 
-/// ICON1.PAM (a PAMF video) → an MP4 the app can play.
+/// ICON1.PAM (a PAMF video; a PSP game's ICON1.PMF, a PSMF one) → an MP4 the app can play.
 fn pam_to_mp4(ffmpeg: &Path, pam: &Path, out: &Path) -> bool {
     // the video as it is, then re-encoded, then read past the PAMF header
     let tries: [&[&str]; 3] = [
@@ -355,7 +372,8 @@ pub fn fill_media_ex(out_dir: &Path, content: &Path, ffmpeg: Option<&Path>, over
     let Some(ff) = ffmpeg else { return };
     let tmp = out_dir.join(".ps3media");
     if may_replace(out_dir, "preview", SRC_PS3) {
-        if let Some(p) = child_ci(content, "ICON1.PAM") {
+        // (a PSP game's: ICON1.PMF, the same kind of video)
+        if let Some(p) = child_ci(content, "ICON1.PAM").or_else(|| child_ci(content, "ICON1.PMF")) {
             let _ = fs::create_dir_all(&tmp);
             let out = tmp.join("preview.mp4");
             if pam_to_mp4(ff, &p, &out) { put("preview", &out); }
@@ -390,6 +408,57 @@ pub fn key(g: &Ps3Game) -> String { g.eboot.clone().unwrap_or_else(|| g.dir.clon
 #[cfg(test)]
 pub(crate) mod tests {
     use super::*;
+
+    #[test]
+    fn installed_games_of_the_rpcs3_that_starts_disc_images() {
+        let _l = ISO_TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        let root = std::env::temp_dir().join(format!("xmb-ps3-pkg-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        set_iso_cache(root.join("cache"));
+        // RPCS3 (complete), a game installed from a .pkg in its dev_hdd0, and only its "games" folder
+        // of disc images added as a source
+        let rp = root.join("RPCS3");
+        fs::create_dir_all(rp.join("platforms")).unwrap();
+        fs::write(rp.join("rpcs3.exe"), b"MZ").unwrap();
+        fs::write(rp.join("platforms").join("qwindows.dll"), b"x").unwrap();
+        fs::write(rp.join("Qt6Core.dll"), b"x").unwrap();
+        let hdd = rp.join("dev_hdd0").join("game").join("NPUB30001");
+        fs::create_dir_all(hdd.join("USRDIR")).unwrap();
+        fs::write(hdd.join("PARAM.SFO"), sfo(&[("TITLE", "Pkg Game"), ("TITLE_ID", "NPUB30001"), ("CATEGORY", "HG")])).unwrap();
+        fs::write(hdd.join("USRDIR").join("EBOOT.BIN"), b"x").unwrap();
+        let isos = rp.join("games");
+        fs::create_dir_all(&isos).unwrap();
+        fs::write(isos.join("Disc.iso"), crate::iso::tests::make_iso(&[("PS3_GAME/PARAM.SFO", &sfo(&[("TITLE", "Disc"), ("TITLE_ID", "BLUS30443"), ("CATEGORY", "DG")]))])).unwrap();
+        let games = root.join("out");
+        fs::create_dir_all(&games).unwrap();
+        let made = crate::gamesrc::sync(&[isos.display().to_string()], &games, &root.join("rec.json"), None, &|_, _| {});
+        let names: Vec<String> = made.iter().map(|d| d.file_name().unwrap().to_string_lossy().to_string()).collect();
+        assert!(names.contains(&"Disc".to_string()) && names.contains(&"Pkg Game".to_string()), "{names:?}");
+        // started by that RPCS3
+        let v: serde_json::Value = serde_json::from_str(&fs::read_to_string(games.join("Pkg Game").join("game.json")).unwrap()).unwrap();
+        let li = crate::gamesrc::parse_lnk(&fs::read(games.join("Pkg Game").join(v["launch"].as_str().unwrap())).unwrap()).unwrap();
+        assert_eq!(li.target.as_deref(), Some(rp.join("rpcs3.exe").display().to_string().as_str()));
+        let _ = fs::remove_dir_all(&root);
+    }
+
+    #[test]
+    fn a_complete_rpcs3_before_a_lone_copy() {
+        let root = std::env::temp_dir().join(format!("xmb-rpcs3-pick-{}", std::process::id()));
+        let _ = fs::remove_dir_all(&root);
+        // "a_old": rpcs3.exe alone (first by name); "b": the whole install
+        let (a, b) = (root.join("a_old"), root.join("b"));
+        fs::create_dir_all(&a).unwrap(); fs::create_dir_all(b.join("platforms")).unwrap();
+        fs::write(a.join("rpcs3.exe"), b"MZ").unwrap();
+        fs::write(b.join("rpcs3.exe"), b"MZ").unwrap();
+        fs::write(b.join("Qt6Core.dll"), b"x").unwrap();
+        fs::write(b.join("platforms").join("qwindows.dll"), b"x").unwrap();
+        assert!(!rpcs3_complete(&a.join("rpcs3.exe")) && rpcs3_complete(&b.join("rpcs3.exe")));
+        assert_eq!(find_rpcs3(&root), Some(b.join("rpcs3.exe")));
+        // (only the lone copy: still that one)
+        fs::remove_dir_all(&b).unwrap();
+        assert_eq!(find_rpcs3(&root), Some(a.join("rpcs3.exe")));
+        let _ = fs::remove_dir_all(&root);
+    }
 
     pub(crate) fn sfo(entries: &[(&str, &str)]) -> Vec<u8> {
         let mut keys = Vec::new();

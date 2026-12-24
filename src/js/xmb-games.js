@@ -3,8 +3,9 @@ import { CONSOLES, FORMAT_NAMES, GAME_MEDIA, MEDIA_MODES, TRI_ZOOM, discIcon, fi
 import { assetUrl, bumpAsset, call, cmpBase, cmpNatural, cmpText, logLine, noExt, stillUrl, thumbUrl } from "./api.js";
 import { sysUrl } from "./themes.js";
 // (Game Settings > Trophies > Off, for a game with trophies won on this computer)
-// (a game known by its name alone renamed: what it's recognized as may change)
-const RENAME_WARNING = "If you change this game's name, its Trophy Collection might change if the new name is recognized as a different game. Continue?";
+// (Game Settings > Change Trophy List, a game whose trophy list was found by its name: asked first)
+const TLIST_ASK = "You can change this game's trophy list based on the game title you enter.";
+const TLIST_WARN = "Warning: If you have earned trophies on this game's current trophy list, they will be deleted if another game's trophy list is recognized by its title.";
 const TROPHY_OFF_WARNING = "This game's trophy progress saved on this computer will be deleted, and trophies its files no longer show won't come back. Continue?";
 
 export const GameMethods = {
@@ -63,7 +64,8 @@ export const GameMethods = {
     const fmtName = (e) => FORMAT_NAMES[e.game.console] || e.game.console || "PS3";
     const byFormat = (a, b) => cmpBase(fmtName(a), fmtName(b)) || byCreated(a, b);
     const order = { created_asc: byCreatedUp, recent: byPlayed, format: byFormat }[this._gameSortId()] || byCreated;
-    // a game with no icon that isn't inside a folder gets the default game icon
+    // a game with no icon gets the default game icon (inside a folder too: By Format / By Album -- left
+    // out there, its row showed an empty frame); a folder's own picture is never that icon
     const withDefault = (e) => e.icon.art ? e : { ...e, icon: { ...e.icon, art: "./assets/icons/system/default_game.png", noIcon: true } };
     if (mode !== "format" && mode !== "album") return [...entries].sort(order).map(withDefault);
     const groups = new Map();
@@ -73,9 +75,10 @@ export const GameMethods = {
       groups.get(k).push(e);
     }
     return [...groups.entries()].sort((a, b) => cmpBase(a[0], b[0])).map(([name, items]) => {
-      const children = [...items].sort(order), n = children.length;
+      const children = [...items].sort(order).map(withDefault), n = children.length;
+      const art = children[0].icon.noIcon ? null : (children[0].icon.art || null);
       return { kind: "drill", title: name, sub: `${n} Title${n !== 1 ? "s" : ""}`,
-        icon: { folder: "game", art: children[0].icon.art || null }, children };
+        icon: { folder: "game", art }, children };
     });
   },
   // "2026-04-09 07:36" (game.json Created) → "9/4/2026  7:36 AM" in the
@@ -95,10 +98,15 @@ export const GameMethods = {
     const time = (b.timeFormat || "24") === "12" ? `${h % 12 || 12}:${mi} ${h < 12 ? "AM" : "PM"}` : `${h}:${mi}`;
     return `${date}\u2002\u2002${time}`;
   },
-  async _refreshGameColumn() {
+  // The Game column drawn again with the games as they are now: only the folders whose contents
+  // changed since they were last read are read again (Sort By, a game changed from the menus;
+  // the whole library is read once, at the start: _buildColumns)
+  // mode: scan_library's -- "changes" (Game Recognition on the source folders that changed too),
+  // "folders" (Sort By: only the Games folder's game folders)
+  async _refreshGameColumn(mode = "changes") {
     const col = this.columns ? this.columns.find((c) => c.id === "game") : null;
     if (!col) return;
-    const games = await call("scan_library");
+    const games = await call("scan_library", { mode });
     // (kept as the list read last: menus drawn again after a theme change use
     // it, and must show the games as they are now, not as they were at start)
     this._lastGames = games;
@@ -137,11 +145,13 @@ export const GameMethods = {
 
   // ---- Game Settings > Game Information: every game's game.json ------------
   _gameSettingsList() {
+    // (which games' trophy lists were found by their names: Change Trophy List in their settings)
+    this._tByNameLoad();
     const games = [...(this._allGames || [])].sort((a, b) => cmpNatural(String(a.title), String(b.title)));
     if (!games.length) return [{ kind: "ph", title: "No Games", sub: "", icon: { sys: "icon_setting_item.png" } }];
     return games.map((g) => ({ kind: "drill", title: gameName(g), sub: g.album ? `Album: ${g.album}` : "",
       // each game's own icon (never the disc, even for the disc game)
-      icon: { art: g.icon ? assetUrl(g.icon) : "./assets/icons/system/default_game.png", gameArt: true },
+      icon: { art: g.icon ? assetUrl(g.icon) : "./assets/icons/system/default_game.png", gameArt: true, gameIcon: true },
       childrenFn: () => this._gameSettingItems(g.folder) }));
   },
   // Folder Console: one row per folder in content/Games that holds games
@@ -200,9 +210,59 @@ export const GameMethods = {
         sub: "On: When a game's options are open, a black see-through band appears behind the game's icon and title." },
       { kind: "setting", ctl: k("hideTitle"), title: "Hide Game Title On Background", icon: SI,
         sub: "On: A game with a background hides its title once the background appears." },
-      { kind: "setting", ctl: k("trophies"), title: "Trophies", icon: SI,
-        sub: "On: The game's trophies appear in Trophy Collection and count toward your trophy level." },
+      // (a game with more than one set -- a RetroAchievements game's subsets, a collection's games --:
+      // its sets each On / Off too, in a menu of their own)
+      (this._tSets && (this._tSets.get(folder)?.groups || []).length)
+        ? { kind: "drill", title: "Trophies", icon: SI, sub: "On: The game's trophies appear in Trophy Collection and count toward your trophy level.",
+            childrenFn: () => this._trophySetItems(folder) }
+        : { kind: "setting", ctl: k("trophies"), title: "Trophies", icon: SI,
+            sub: "On: The game's trophies appear in Trophy Collection and count toward your trophy level." },
+      // (only a game whose trophy list was found by its name -- or none found, the game known by its
+      // name alone --, its trophies On: lib.rs games_trophies_by_name)
+      ...(this._tByName && this._tByName.has(folder) && this._gameByFolder(folder)?.trophies !== false
+        ? [{ kind: "action", act: `gm_tlist::${folder}`, title: "Change Trophy List", icon: SI }] : []),
     ];
+  },
+  // The games whose trophy lists were found by their names (for Change Trophy List): read when
+  // Game Information opens, its game's settings made again when it arrives
+  async _tByNameLoad() {
+    const user = this.user && this.user.id; if (!user) return;
+    const games = (this._allGames || []).filter((g) => g.folder).map((g) => ({ folder: g.folder, title: String(g.trophyTitle || g.title || ""), launch: String(g.launch || "") }));
+    let list = []; try { list = await call("games_trophies_by_name", { user, games }) || []; } catch (e) { return; }
+    this._tByName = new Set(list);
+    const lvl = this.levels && this.levels.length ? this._level() : null;
+    const gm = lvl && (lvl.items || []).map((i) => this._gmParse(i.ctl)).find(Boolean);
+    // (made again only when Change Trophy List has to come or go: made again every time it arrived
+    // the first time -- the whole menu drawn again --, every game's icon in the list beside it jumped)
+    if (!gm) return;
+    const has = (lvl.items || []).some((i) => i.act === `gm_tlist::${gm.folder}`);
+    const should = this._tByName.has(gm.folder) && this._gameByFolder(gm.folder)?.trophies !== false;
+    if (has !== should) this._rebuildLevel(() => this._gameSettingItems(gm.folder));
+  },
+  // Game Settings > Change Trophy List: asked first (its earned trophies may go), then "Enter a game
+  // title.": the trophy list of that title (lib.rs game_trophy_list_change; its art only when a
+  // scraping option is used: looked up by that title first then). Nothing found, or the same list:
+  // nothing changes, "No new trophy list found". Circle: back to the game's settings.
+  _gmTrophyList(folder) {
+    const g = this._gameByFolder(folder); if (!g) return;
+    this.overlay = this.confirm;
+    this.confirm.open(TLIST_ASK, [{ label: "Yes", id: "yes" }, { label: "No", id: "no" }], (ch) => {
+      this.confirm.close(); this.overlay = null;
+      if (!ch || ch.id !== "yes") { this._layoutItems(this.root.clientWidth, this.root.clientHeight); return; }
+      this.overlay = this.textForm;
+      this.textForm.open({ title: `${gameName(g)}: Change Trophy List`, prompt: "Enter a game title.", fields: [{ key: "v", label: "Game Title", value: String(g.trophyTitle || g.title || ""), required: true }] },
+        async (out) => {
+          this.textForm.close(); this.overlay = null;
+          const title = String(out.v || "").trim(); if (!title) return;
+          const user = this.user && this.user.id; if (!user) return;
+          const r = await this._runLocked(`gm_tlist::${folder}`, "Looking the game up...",
+            () => call("game_trophy_list_change", { user, folder, title, launch: String(g.launch || "") }).catch(() => null),
+            async (r) => { if (r && r.list === "changed") { await this._refreshGameColumn(); if (this._trophyLoad) { await this._trophyLoad(true).catch(() => {}); if (this._trophyReread) this._trophyReread(); } } });
+          // (nothing new under that title -- or no connection --: nothing changed)
+          if (!r || r.list !== "changed") { this.audio.play("error", 0.4); this._shotFeedback("No new trophy list found", "error"); }
+        },
+        () => { this.textForm.close(); this.overlay = null; this._layoutItems(this.root.clientWidth, this.root.clientHeight); });
+    }, () => { this.confirm.close(); this.overlay = null; }, { warn: TLIST_WARN, after: "Proceed?" });
   },
   // Game Settings > Icon / Background / Video / Music: a file from the app's
   // folders (picked from a grid of thumbnails, like the Photo Gallery), any
@@ -241,7 +301,9 @@ export const GameMethods = {
       return { label: noExt(f.title || f.path.split(/[\\/]/).pop()), id: f.path, thumb: art, vsrc: m.kind !== "music" && isVid(f.path) ? assetUrl(f.path) : null };
     });
     this.overlay = this.listPicker;
-    this.listPicker.open({ title: m.title, items, grid: true, submit: "Select" }, async (it) => {
+    // (the folder's section icon in the middle of the pictures' loading icon)
+    const flat = this._secFlatOf({ icon: "photo", background: "photo", trophy: "photo", preview: "video", music: "music" }[m.kind]);
+    this.listPicker.open({ title: m.title, items, grid: true, submit: "Select", flat }, async (it) => {
       this.listPicker.close(); this.overlay = null;
       if (it && it.id) await this._gameMediaApply(folder, m, it.id);
     }, () => { this.listPicker.close(); this.overlay = null; this._gameMediaMenu(m.kind, folder); });
@@ -275,6 +337,33 @@ export const GameMethods = {
     const got = [r.icon && "icon", r.background && "background", r.preview && "video", r.name && "name", r.console && `console (${r.console})`].filter(Boolean);
     this._shotFeedback(r.message || `Found: ${got.join(", ")}`);
     if (r.message) this.audio.play("error", 0.4);
+  },
+  // Game Settings > Trophies of a game with more than one set: All Trophies (the game's Trophies
+  // On / Off), then each set On / Off (Off: left out of Trophy Collection, the level and the pop-ups,
+  // its trophies kept: trophies.rs visible)
+  _trophySetItems(folder) {
+    const SI = { sys: "icon_setting_item.png" };
+    const groups = (this._tSets && this._tSets.get(folder)?.groups) || [];
+    return [{ kind: "setting", ctl: `gm:trophies:${folder}`, title: "All Trophies", icon: SI },
+      ...groups.map((gr, i) => ({ kind: "setting", ctl: `gmset:${i}:${folder}`, title: gr.title || `Set ${i + 1}`, icon: SI }))];
+  },
+  _gmsetParse(ctl) {
+    const m = /^gmset:(\d+):(.*)$/.exec(ctl || ""); if (!m) return null;
+    const set = this._tSets && this._tSets.get(m[2]);
+    return { i: +m[1], folder: m[2], groups: (set && set.groups) || [] };
+  },
+  _gmsetValue(ctl) { const p = this._gmsetParse(ctl), gr = p && p.groups[p.i]; return gr ? (gr.off ? "Off" : "On") : ""; },
+  async _gmsetToggle(ctl) {
+    const p = this._gmsetParse(ctl), gr = p && p.groups[p.i];
+    if (!gr) return;
+    this.audio.play("cursor_up", 0.4);
+    gr.off = !gr.off;
+    const off = p.groups.filter((x) => x.off).map((x) => x.id);
+    const g = this._gameByFolder(p.folder); if (g) g.trophySetsOff = off;
+    this._layoutItems(this.root.clientWidth, this.root.clientHeight);
+    try { await this._gmSave(p.folder, { trophySetsOff: off }); } catch (e) {}
+    // (the lists as shown now: the set in or out of Trophy Collection and the level)
+    if (this._trophyReread) await this._trophyReread();
   },
   _gmParse(ctl) { const m = /^gm:([^:]+):(.*)$/.exec(ctl || ""); return m ? { key: m[1], folder: m[2] } : null; },
   // Game Options Band / Hide Game Title on Background: each game's own choice
@@ -319,18 +408,31 @@ export const GameMethods = {
     // (and it's looked up again under the new name, without waiting on it)
     if ("title" in patch) this._gameRenamed(folder);
   },
+  // A game's folder renamed (its new title, or a copy deleted and the others numbered again:
+  // lib.rs game_delete): the game takes its new folder where the page holds it (the games read,
+  // its trophies, when it was played last).
+  _gameFolderMoved(folder, to) {
+    const g = this._gameByFolder(folder);
+    if (g) {
+      g.folder = to;
+      // (its pictures, video and music are in it: they're where it is now -- an icon still at the
+      // old folder would show as a broken picture in the menus made again before the games are read again --)
+      const at = (p) => typeof p === "string" && p.length > folder.length && p.slice(0, folder.length).toLowerCase() === folder.toLowerCase() && /[\\/]/.test(p[folder.length]);
+      for (const k of Object.keys(g)) if (k !== "folder" && at(g[k])) g[k] = to + g[k].slice(folder.length);
+    }
+    // (its trophies: under the new folder at once, as trophies.rs folder_renamed keeps them)
+    const ts = this._tSets && this._tSets.get(folder);
+    if (ts) { this._tSets.delete(folder); this._tSets.set(to, { ...ts, folder: to }); }
+    const played = this.user && this.user.gamePlayed;
+    if (played && played[folder] != null) { played[to] = played[folder]; delete played[folder]; this._persistUser(); }
+  },
   // The game's folder renamed after its new name: the game takes its new folder everywhere
   // the page holds it (the games read, what was played last, Game Settings' open menus).
   async _gmFolderRename(folder, title) {
     let to = folder;
     try { to = await call("game_folder_rename", { folder, title: String(title) }) || folder; } catch (e) { return folder; }
     if (to === folder) return folder;
-    const g = this._gameByFolder(folder); if (g) g.folder = to;
-    // (its trophies: under the new folder at once, as trophies.rs folder_renamed keeps them)
-    const ts = this._tSets && this._tSets.get(folder);
-    if (ts) { this._tSets.delete(folder); this._tSets.set(to, { ...ts, folder: to }); }
-    const played = this.user && this.user.gamePlayed;
-    if (played && played[folder] != null) { played[to] = played[folder]; delete played[folder]; this._persistUser(); }
+    this._gameFolderMoved(folder, to);
     // (Game Settings > Game Information open on this game: its menu and the list above it made
     // again with the new folder, the cursor where it was)
     const n = this.levels ? this.levels.length : 0;
@@ -356,7 +458,16 @@ export const GameMethods = {
   async _gameRenamed(folder) {
     const g = this._gameByFolder(folder), user = this.user && this.user.id; if (!g || !user) return;
     let r = ""; try { r = await call("game_renamed", { user, folder, title: String(g.title || ""), launch: String(g.launch || "") }); } catch (e) { return; }
+    // (no internet connection: done once there's one, looked for every minute)
+    if (r === "pending") { this._renamedRetry(); return; }
     await this._gameLookedUp(r, [folder]);
+  },
+  _renamedRetry() {
+    if (this._renamedT) return;
+    this._renamedT = setInterval(async () => {
+      const left = await this._gamesRenamedPending();
+      if (!left) { clearInterval(this._renamedT); this._renamedT = 0; }
+    }, 60000);
   },
   async _gameLookedUp(r, folders) {
     if (r === "art") { for (const f of folders) { const g = this._gameByFolder(f); if (g) for (const k of ["icon", "background", "preview"]) bumpAsset(g[k]); } await this._afterGameArt(folders[0]); }
@@ -365,12 +476,16 @@ export const GameMethods = {
   // (the games renamed while there was no internet: looked up at a start with it)
   async _gamesRenamedPending() {
     const user = this.user && this.user.id; if (!user) return;
-    let done = []; try { done = await call("game_renamed_pending", { user }) || []; } catch (e) { return; }
+    let done = []; try { done = await call("game_renamed_pending", { user }) || []; } catch (e) { return true; }
     if (done.length) await this._gameLookedUp("art", done);
+    // (still waiting on the internet: looked for again in a minute -- one done offline at a start too --)
+    let left = false; try { left = await call("game_renamed_waiting", {}); } catch (e) {}
+    if (left) this._renamedRetry();
     // (a game's Game Settings open: shown again with what was found)
     const lvl = this.levels && this.levels.length ? this._level() : null;
     const gm = lvl && (lvl.items || []).map((i) => this._gmParse(i.ctl)).find((p) => p && done.includes(p.folder));
     if (gm) this._rebuildLevel(() => this._gameSettingItems(gm.folder));
+    return left;
   },
   _gmAdjust(ctl, dir) {
     const p = this._gmParse(ctl), g = p && this._gameByFolder(p.folder);
@@ -406,18 +521,16 @@ export const GameMethods = {
       async (out) => {
         this.textForm.close(); this.overlay = null;
         const v = String(out.v || "").trim();
-        const save = async () => { g[p.key] = v; await this._gmSave(g.folder, { [p.key]: v }); };
+        const save = async (extra = {}) => { g[p.key] = v; Object.assign(g, extra.g || {}); await this._gmSave(g.folder, { [p.key]: v, ...(extra.meta || {}) }); };
         if (p.key !== "title" || v === String(g.title || "") || !v) { await save(); return; }
-        // (renamed, a game known by its name alone: told first that its trophies may change)
+        // (renamed: its trophy list never changes with it -- Change Trophy List does that --: a game
+        // whose list was found by its name keeps being looked up by the name it had, "trophyTitle",
+        // lib.rs game_renamed; read from what's kept on this computer, so offline too)
         const user = this.user && this.user.id;
-        const byId = user ? await call("game_known_by_id", { user, folder: g.folder, title: String(g.title || ""), launch: String(g.launch || "") }).catch(() => true) : true;
-        if (byId) { await save(); return; }
-        this.overlay = this.confirm;
-        this.confirm.open(RENAME_WARNING, [{ label: "Yes", id: "yes" }, { label: "No", id: "no" }], async (ch) => {
-          this.confirm.close(); this.overlay = null;
-          if (ch && ch.id === "yes") { this.audio.play("enter", 0.5); await save(); }
-          this._layoutItems(this.root.clientWidth, this.root.clientHeight);
-        }, () => { this.confirm.close(); this.overlay = null; });
+        if (g.trophyTitle || !user) { await save(); return; }
+        const byName = await call("game_trophies_by_name", { user, folder: g.folder, title: String(g.title || ""), launch: String(g.launch || "") }).catch(() => false);
+        if (byName) { const keep = String(g.title || ""); await save({ g: { trophyTitle: keep }, meta: { trophyTitle: keep } }); }
+        else await save();
       },
       () => { this.textForm.close(); this.overlay = null; });
   },
@@ -519,11 +632,15 @@ export const GameMethods = {
       async (yes) => {
         this.gameConfirm.close(); this.overlay = null;
         if (!yes) return;
-        try { await call("game_delete", { folder: game.folder }); }
-        catch (e) { this.audio.play("error", 0.4); return; }
+        let moved = [];
+        try { moved = await call("game_delete", { folder: game.folder }) || []; }
+        catch (e) { this.audio.play("error", 0.4); this._shotFeedback(String(e || "The game couldn't be deleted"), "error"); return; }
         this._allGames = (this._allGames || []).filter((g) => g.folder !== game.folder);
-        // (the menu waits, with the loading clock, until the lists are drawn again)
-        await this._refreshGameColumn();
+        // (its other copies numbered again: their new folders)
+        for (const [from, to] of moved) this._gameFolderMoved(from, to);
+        // (the menu waits, with the loading clock, until the lists are drawn again: only the
+        // games read again, no Game Recognition -- deleting a game finds none --)
+        await this._refreshGameColumn("folders");
         this._rebuildLevel(this._detectedGameItems);
       });
   },
@@ -698,10 +815,13 @@ Are you sure you want to continue?`,
       group: { options: ["format", "album", "all"].map((id) => MEDIA_MODES.game.find((m) => m.id === id)).filter(Boolean).map((m) => ({ id: m.id, label: m.label })),
         current: this._mediaMode("game") },
     } }, (id, val) => {
-      if (id === "sort") { if (this.user) { this.user.gameSort = val; this._persistUser(); } this.gameMenu.close(); done(); this._refreshGameColumn(); return; }
+      if (id === "sort") { if (this.user) { this.user.gameSort = val; this._persistUser(); } this.gameMenu.close(); done(); this._refreshGameColumn("folders"); return; }
       if (id === "group") {
         this.mediaMode.game = val; if (this.user) { this.user.mediaMode = this.mediaMode; this._persistUser(); }
-        this.gameMenu.close(); done(); Promise.resolve(this._rebuildAndStay()).then(() => this._updateMediaSort(true)); return;
+        // (the games looked at again first: only the Games folder's game folders, see _cycleMediaMode)
+        this.gameMenu.close(); done();
+        call("scan_library", { mode: "folders" }).then((g) => { if (Array.isArray(g)) this._lastGames = g; }, () => {})
+          .then(() => this._rebuildAndStay()).then(() => this._updateMediaSort(true)); return;
       }
       if (id === "start") { this.gameMenu.close(); done(); this.audio.play("enter", 0.6); this._launch(game); return; }
       if (id === "info") { this.audio.play("enter", 0.5); this.gameMenu.close(); done(); this._gameInfoPanel(game); return; }
@@ -782,10 +902,14 @@ Are you sure you want to continue?`,
       async (yes) => {
         this.gameConfirm.close(); this.overlay = null;
         if (!yes) return;
-        try { await call("game_delete", { folder: game.folder }); }
-        catch (e) { this.audio.play("error", 0.4); }
-        // (the menu waits, with the loading clock, until the list is drawn again)
-        await this._refreshGameColumn();
+        let moved = [];
+        try { moved = await call("game_delete", { folder: game.folder }) || []; }
+        catch (e) { this.audio.play("error", 0.4); this._shotFeedback(String(e || "The game couldn't be deleted"), "error"); return; }
+        // (its other copies numbered again: their new folders)
+        for (const [from, to] of moved) this._gameFolderMoved(from, to);
+        // (the menu waits, with the loading clock, until the list is drawn again: only the games
+        // read again, no Game Recognition -- deleting a game finds none --)
+        await this._refreshGameColumn("folders");
       });
   },
   // Information: the game's icon and its details (Buyer = the signed-in user).

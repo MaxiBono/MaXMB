@@ -172,13 +172,14 @@
 /* ==== the selected player card, measured on the console's captures (BF84E470,
    1D967F25, 79AF1AB0; 1920 x 1080; the card is drawn at 1.25, so each size
    here is the capture's / 1.25): 800 x 176 at 478, 417. Its colour is
-   see-through (about 3/4), with a 2 px rim in the colour itself; the light
-   over its top (40 % white down to 11 %) ends at a clear line 88 px down, and
+   see-through (81 %: the same colour over the same background as BF84E470, pixel by pixel), with
+   a 2 px rim in the colour itself; the light over its top (35 % white down to 8 %, as measured
+   row by row on BF84E470 over its card's own colour) ends at a clear line 88 px down, and
    runs over the avatar's window too (160 x 159 at 8, 10: a hole in the card);
    the bubble is 443 x 50 at 189, 13; the trophy's star always at 646. ==== */
 .item.item-card.sel .fc-root { width: 640px; height: 140.8px; }
 .item.item-card.sel .friend-card { border-radius: 11.5px;
-  background: color-mix(in srgb, var(--card-bg, #868485) 76%, transparent);
+  background: color-mix(in srgb, var(--card-bg, #868485) 81%, transparent);
   /* (its outline the card's own colour as it is from its middle down, IMG_3190: not a rim of
      the colour drawn solid, which showed lighter than the see-through card around it; the light
      stays inside it, so the top edge too is the card's colour) */
@@ -190,7 +191,9 @@
 /* (the light: a layer of its own inside the rim, with the rim's inner corners,
    so no corner of the card's colour is left unlit beside it) */
 .item.item-card.sel .friend-card::before { content: ""; position: absolute; left: 1.6px; right: 1.6px; top: 1.6px; height: 69.8px; border-radius: 9.9px 9.9px 0 0; pointer-events: none;
-  background: linear-gradient(180deg, rgba(255,255,255,0.48) 0, rgba(255,255,255,0.08) 68.8px, rgba(255,255,255,0) 69.8px); }
+  background: linear-gradient(180deg, rgba(255,255,255,0.33) 0, rgba(255,255,255,0.35) 8px, rgba(255,255,255,0.282) 24.8px,
+    rgba(255,255,255,0.221) 36.8px, rgba(255,255,255,0.152) 48.8px, rgba(255,255,255,0.103) 60.8px, rgba(255,255,255,0.083) 68.8px,
+    rgba(255,255,255,0) 69.8px); }
 .item.item-card.sel .fc-avslot { left: 5.2px; top: 7.2px; width: 130px; height: 128.8px; border-radius: 6.3px; }
 /* (where the window's soft edge and the avatar's meet, the screen behind showed through as a thin
    dark line beside the avatar, for some cards and not others depending on where in a pixel the
@@ -209,6 +212,10 @@
 .fc-avunder.av-stock > i { -webkit-mask-size: 57.8% 57.8%; mask-size: 57.8% 57.8%; }
 /* (a picture trimmed to fill its window: drawn all over it) */
 .fc-root:has(.fc-avslot.av-trim) .fc-avunder > i { -webkit-mask: none; mask: none; }
+/* (a see-through picture -- a figure on nothing, its head or feet at the window's edge --: none,
+   as on the big card; the card's colour drawn under its edge showed inside the window there, a
+   strip of it beside the picture under the light) */
+.fc-root:has(.fc-avslot.av-clear) .fc-avunder { display: none; }
 /* (the card's light goes on over the avatar, down to the same line: its end where the card's
    own ends, 71.4 from the card's top -- the avatar's window 7.2 down --, one line across both) */
 .item.item-card.sel .fc-glass { inset: 0; height: auto; border-radius: 0;

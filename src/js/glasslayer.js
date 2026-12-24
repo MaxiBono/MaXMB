@@ -40,8 +40,10 @@ in vec2 vL; out vec4 o;
 void main() {
   vec2 q = (vL - 0.5) / uBox + 0.5;                     // (the square picture's own coordinates)
   if (q.x < 0.0 || q.y < 0.0 || q.x > 1.0 || q.y > 1.0) { o = vec4(0.0); return; }
-  vec4 m = texture(uMap, q);
-  vec4 s = texture(uShade, q);                          // the glass itself (straight alpha)
+  // (both pictures are kept premultiplied, with their smaller copies for small icons -- _shadeTex /
+  // _mapTex --: back to straight alpha here)
+  vec4 m = texture(uMap, q); m.rgb = m.a > 0.0 ? m.rgb / m.a : vec3(0.5, 0.5, 0.0);
+  vec4 s = texture(uShade, q); s.rgb = s.a > 0.0 ? s.rgb / s.a : vec3(0.0);   // the glass itself (straight alpha)
   float A = m.a;
   vec2 n = m.rg * 2.0 - 1.0;                            // the surface's tilt (x right, y down)
   float rim = m.b;
@@ -102,10 +104,10 @@ export class GlassLayer {
     this.backdrop = false; this._bd = null; this._bdAt = 0;
     c.addEventListener("webglcontextlost", (e) => { e.preventDefault(); this.ok = false; this.stop(); });
   }
-  _tex() {
+  _tex(mip = false) {
     const gl = this.gl, t = gl.createTexture();
     gl.bindTexture(gl.TEXTURE_2D, t);
-    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
+    gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MIN_FILTER, mip ? gl.LINEAR_MIPMAP_LINEAR : gl.LINEAR); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_MAG_FILTER, gl.LINEAR);
     gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_S, gl.CLAMP_TO_EDGE); gl.texParameteri(gl.TEXTURE_2D, gl.TEXTURE_WRAP_T, gl.CLAMP_TO_EDGE);
     return t;
   }
@@ -354,19 +356,33 @@ void main() { vec4 c = texture(uT, vT) * uCol; o = vec4(c.rgb, c.a * uA); }`;
     for (const el of [...document.querySelectorAll(".lg-on, .lg-live")]) this.detach(el);
     this._freeBackdrop();
     if (this.ok) { const gl = this.gl; for (const v of this.shades.values()) gl.deleteTexture(v.tex); for (const v of this.maps.values()) gl.deleteTexture(v.tex); }
-    this.shades.clear(); this.maps.clear(); this._sig = "";
+    this.shades.clear(); this.maps.clear(); this._sig = ""; this._lastTile = null;
   }
   // the icons' glass shapes were made again (Delete Icon Shading / All Cache):
   // the old ones let go
   forgetMaps() {
     if (this.ok) for (const v of this.maps.values()) this.gl.deleteTexture(v.tex);
-    this.maps.clear(); this._sig = "";
+    this.maps.clear(); this._sig = ""; this._lastTile = null;
   }
   // an icon to draw: key (its picture's name), map (iconshade glassMap), url (its glass image)
   attach(el, map, url) {
     if (!this.ok || !map || !url) { this.detach(el); return; }
     el.__lg = { map, url, solid: el.classList.contains("cust-solid") }; el.__lgKey = null;
     el.classList.add("lg-live");
+    // (a new copy of an icon drawn before -- entering or leaving a menu builds its row and column again --:
+    // the glass it last had, at once, until it's drawn again where it is now; without it, it showed its
+    // plain glass for a frame or more, without the bent background behind it, a dark flash)
+    if (!el.__lgc) {
+      const old = this._lastTile && this._lastTile.get(`${map.id}|${url}`);
+      if (old && old.width > 1) {
+        try {
+          const c = el.__lgc = document.createElement("canvas");
+          c.className = "lg-canvas"; c.width = old.width; c.height = old.height;
+          (c.__ctx = c.getContext("2d")).drawImage(old, 0, 0);
+          el.appendChild(c); el.classList.add("lg-on");
+        } catch (e) { /* (drawn as usual) */ }
+      }
+    }
     this._sig = "";
   }
   detach(el) {
@@ -412,18 +428,26 @@ void main() { vec4 c = texture(uT, vT) * uCol; o = vec4(c.rgb, c.a * uA); }`;
     if (v) { v.used = this._frame; return v.tex; }
     const img = loadedIcon(url);
     if (!img) { loadIconImage(url).then(() => { this._sig = ""; }).catch(() => {}); return null; }
-    const gl = this.gl, tex = this._tex();
-    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    // (with its smaller copies, made from it premultiplied so its see-through edge doesn't darken them: a
+    // small icon -- the info box's friends icon -- drawn from the copy of its size, its edges smooth, not
+    // from the full picture with most of its pixels skipped, its edges stepped)
+    const gl = this.gl, tex = this._tex(true);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, true);
     gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, gl.RGBA, gl.UNSIGNED_BYTE, img);
+    gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
+    gl.generateMipmap(gl.TEXTURE_2D);
     this.shades.set(url, { tex, used: this._frame });
     return tex;
   }
   _mapTex(map) {
     const v = this.maps.get(map.id);
     if (v) { v.used = this._frame; return v.tex; }
-    const gl = this.gl, t = this._tex();
+    // (the same: premultiplied here, with its smaller copies)
+    const gl = this.gl, t = this._tex(true), d = map.data, pm = new Uint8Array(d.length);
+    for (let i = 0; i < d.length; i += 4) { const a = d[i + 3] / 255; pm[i] = Math.round(d[i] * a); pm[i + 1] = Math.round(d[i + 1] * a); pm[i + 2] = Math.round(d[i + 2] * a); pm[i + 3] = d[i + 3]; }
     gl.pixelStorei(gl.UNPACK_PREMULTIPLY_ALPHA_WEBGL, false);
-    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map.w, map.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, map.data);
+    gl.texImage2D(gl.TEXTURE_2D, 0, gl.RGBA, map.w, map.h, 0, gl.RGBA, gl.UNSIGNED_BYTE, pm);
+    gl.generateMipmap(gl.TEXTURE_2D);
     this.maps.set(map.id, { tex: t, used: this._frame });
     return t;
   }
@@ -517,6 +541,13 @@ void main() { vec4 c = texture(uT, vT) * uCol; o = vec4(c.rgb, c.a * uA); }`;
       ctx.clearRect(0, 0, tw, th);
       ctx.drawImage(this.canvas, sx, sy, tw, th, 0, 0, tw, th);
       if (!el.classList.contains("lg-on")) el.classList.add("lg-on");
+      // (kept for a new copy of the same icon: attach)
+      const lgd = el.__lg;
+      if (lgd) {
+        const m = this._lastTile || (this._lastTile = new Map()), k = `${lgd.map.id}|${lgd.url}`;
+        m.delete(k); m.set(k, c);
+        if (m.size > 256) m.delete(m.keys().next().value);
+      }
     }
     // pictures no longer shown for a while: let go
     // (and so are the icons' glass shapes: a new PS3 theme's icons each have their own,

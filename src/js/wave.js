@@ -10,6 +10,7 @@
 
 import { RealWave } from "./wavegl.js";
 import { OriginalWave } from "./ps3wave/original.js";
+import { logLine } from "./api.js";
 import { ps3Background } from "./ps3wave/background.js";
 
 export const MONTH_COLORS = {
@@ -51,8 +52,16 @@ export class WaveBackground {
     // chosen again in Wave Style.
     this._guard = opts.guard || null;
     const g = this._guardState();
-    if (g.originalWave === "failed") this._originalFailed = true;
+    // (found too slow, or too long to start, before its timing left out the page's own busy
+    // moments -- the library read at the start, a long song --: tried again, once)
+    if (g.originalWave === "failed" && /too slow|took too long/.test(g.reason || "") && !g.slowRecheck) {
+      this._guardSet("", null);
+      try { this._guard && this._guard.note && this._guard.note("slowRecheck", 1); } catch (e) {}
+    } else if (g.originalWave === "failed") this._originalFailed = true;
     else if (g.originalWave === "trial") { this._originalFailed = true; this._guardSet("failed", "the system stopped while the Original wave was starting"); }
+    // (it ran well on this computer before: a failure now -- the computer just started, still busy
+    // with the programs starting with it -- is only for now, see _makeEngine's fail)
+    this._provenOk = g.originalWave === "ok";
     this._makeEngine(this._originalFailed || this.style === "linkev" ? "linkev" : "original");
     window.__menuTint = () => this.updateMenuTint();
     this.updateMenuTint();
@@ -140,7 +149,7 @@ export class WaveBackground {
     style = style === "linkev" ? "linkev" : "original";
     const userChange = style !== this.style;
     this.style = style;
-    const vis = !!opts.visualizer;
+    const vis = this._vis = !!opts.visualizer;
     const want = vis ? "linkev" : style === "original" && !this._originalFailed ? "original" : "linkev";
     // (the Wave Style chosen by hand: nothing kept aside for later)
     if (userChange && !vis && this._parked && this._parked.kind !== want) this._dropParked();
@@ -189,6 +198,17 @@ export class WaveBackground {
     this._guardSet("", null);
     if (this.style === "original") { this._makeEngine("original"); this.onStyleChange && this.onStyleChange(); }
   }
+  // (a minute after a failure on a computer it had run well on: the Original wave again, if it's
+  // still the Wave Style chosen; the Visualizer Wave showing meanwhile: once it's gone, setStyle)
+  _retryAfterFail() {
+    if (!this._originalFailed || this.style !== "original") return;
+    this._originalFailed = false; this._failReason = null;
+    logLine("info", `wave: the Original wave tried again (a minute after it stopped)${this._vis ? ", once the Visualizer Wave is gone" : ""}`);
+    if (this._vis) return;
+    if (this._parked) this._dropParked();
+    this._makeEngine("original");
+    this.onStyleChange && this.onStyleChange();
+  }
   _guardState() { try { return (this._guard && this._guard.state()) || {}; } catch (e) { return {}; } }
   _guardSet(st, reason) { try { this._guard && this._guard.set(st, reason); } catch (e) {} }
   // park: keep the renderer on screen aside instead of letting it go (see setStyle)
@@ -227,15 +247,29 @@ export class WaveBackground {
       const fail = (e) => {
         if (this.real !== w) return;
         this._failReason = (e && e.message) || null;
+        logLine("warn", `wave: the Original wave stopped (${this._failReason || "?"}): linkev's is used`);
         // (the files missing: nothing to remember, it's tried again next time)
         if (e && e.files) { if (this._guardState().originalWave === "trial") this._guardSet("", null); }
+        // (it ran well on this computer before: not remembered -- the next start has it again, as
+        // chosen --, and tried again in a minute, once, the computer settled meanwhile; before,
+        // a start just after the computer's own, slow, left linkev's for good until Original was
+        // chosen again by hand)
+        else if (this._provenOk) {
+          const again = !this._retriedOnce;
+          logLine("warn", `wave: the Original wave ran well on this computer before: not remembered as failed (Wave Style stays Original)${again ? "; tried again in 60 s" : "; tried again at the next start"}`);
+          if (again) { this._retriedOnce = true; clearTimeout(this._retryT); this._retryT = setTimeout(() => this._retryAfterFail(), 60000); }
+        }
         else this._guardSet("failed", this._failReason);
         this._originalFailed = true;
         this._makeEngine("linkev");
         this.onStyleChange && this.onStyleChange();
       };
       w.onFail = fail;
-      w.ready.then(() => { if (this.real === w) { this.updateMenuTint(); this.onStyleChange && this.onStyleChange(); } }, fail);
+      const t0 = performance.now();
+      w.ready.then(() => {
+        logLine("info", `wave: the Original wave is ready, ${Math.round(performance.now() - t0)} ms`);
+        if (this.real === w) { this.updateMenuTint(); this.onStyleChange && this.onStyleChange(); }
+      }, fail);
     } else this.real = new RealWave(canvas);
     this.real.resetParams();
     this.real.applyParams(this._params);

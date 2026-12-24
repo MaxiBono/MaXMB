@@ -28,6 +28,9 @@ pub struct Game {
     #[serde(default)] pub hide_title: Option<bool>,
     /// Game Settings > Trophies (game.json "trophies"; None = On)
     #[serde(default)] pub trophies: Option<bool>,
+    /// the name its trophy list is looked up by when it isn't its title (game.json "trophyTitle"):
+    /// renamed with Keep Current Trophy List, its name before (empty: its title)
+    #[serde(default)] pub trophy_title: String,
     #[serde(default)] pub launch: String,
     #[serde(default)] pub args: Vec<String>,
     pub icon: Option<String>,

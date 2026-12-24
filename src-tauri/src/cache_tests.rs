@@ -98,19 +98,19 @@ fn thumbnails_with_and_without_ffmpeg() {
     let dirs = crate::thumbs::Dirs { temp: d.join("t_temp"), app: d.join("t_app") };
     use crate::thumbs::thumb;
     // a big photo: a small copy, made once and kept
-    let (b1, _) = thumb(&d.join("photo.jpg"), &dirs, false, None).expect("photo thumbnail");
+    let (b1, _) = thumb(&d.join("photo.jpg"), &dirs, false, None, None).expect("photo thumbnail");
     assert!(b1.len() < fs::metadata(d.join("photo.jpg")).unwrap().len() as usize, "smaller than the photo");
     let made = fs::read_dir(&dirs.temp).unwrap().flatten().count();
     assert!(made >= 1, "kept in the temporary folder");
-    let (b2, _) = thumb(&d.join("photo.jpg"), &dirs, false, None).unwrap();
+    let (b2, _) = thumb(&d.join("photo.jpg"), &dirs, false, None, None).unwrap();
     assert_eq!(b1, b2, "the kept copy is used");
     // a video's still: needs FFmpeg; without it nothing (and nothing breaks)
-    assert!(thumb(&d.join("clip.mp4"), &dirs, true, None).is_none(), "no video still without ffmpeg");
-    assert!(thumb(&d.join("clip.mp4"), &dirs, true, Some(&fm)).is_some(), "video still with ffmpeg");
+    assert!(thumb(&d.join("clip.mp4"), &dirs, true, None, None).is_none(), "no video still without ffmpeg");
+    assert!(thumb(&d.join("clip.mp4"), &dirs, true, Some(&fm), None).is_some(), "video still with ffmpeg");
     // the cache deleted (Delete Photo Thumbnails): made again
     for e in fs::read_dir(&dirs.temp).unwrap().flatten() { fs::remove_file(e.path()).unwrap(); }
-    assert!(thumb(&d.join("photo.jpg"), &dirs, false, None).is_some());
-    assert!(thumb(&d.join("clip.mp4"), &dirs, true, Some(&fm)).is_some());
+    assert!(thumb(&d.join("photo.jpg"), &dirs, false, None, None).is_some());
+    assert!(thumb(&d.join("clip.mp4"), &dirs, true, Some(&fm), None).is_some());
     assert!(fs::read_dir(&dirs.temp).unwrap().flatten().count() >= 2, "both made again");
     let _ = fs::remove_dir_all(&d);
 }

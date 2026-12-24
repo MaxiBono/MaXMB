@@ -12,10 +12,10 @@
 // (xmb-psn.js), the Internet Browser (xmb-browser.js); sections (sections.js);
 // what they share is in xmb-shared.js.
 import { spinAt, AvatarPicker, ColorPicker, Confirm, GameInfoPanel, KeybindMenu, ListPicker, MusicPlayer, PhotoGrid, PlaylistPicker, ProfileCard, PsnSignIn, SideMenu, TextForm, VIRTUAL_KB, avWaitCheck, holdAccel } from "./ui.js";
-import { BASE_COLUMNS, CARD_COMPACT_X, CARD_X, CAT_GAP, CAT_GAP_SEL, CAT_SEL_Y, CAT_Y, DISC_HOLD_MS, DWELL_MS, GAME_PITCH, GHOST_DX, GRID_BOX, GRID_BOX_SEL, GRID_COLS, GRID_DX, GRID_X0, __set_ICON_AUTO_DEFAULT, __set_ICON_AUTO_GAIN, __set_ICON_AUTO_RGB, IDLE_FADE_COLS, ITEM_ABOVE_Y, ITEM_BELOW_Y, ITEM_PITCH, ITEM_SPINE_Y, MEDIA_MODES, SPINE_X, applyIconColorVar, autoLogHTML, consoleBadge, dimTo, drillX, dropMedia, esc, iconHTML, isUserContent, itemIcon, labelHTML, resetLabel, setPlayerIconTint, spineNow, __set_spineNow, watchArtLoading, watchArtRatio } from "./xmb-shared.js";
+import { BASE_COLUMNS, CARD_COMPACT_X, CARD_X, CAT_GAP, CAT_GAP_SEL, CAT_SEL_Y, CAT_Y, DISC_HOLD_MS, DWELL_MS, GAME_PITCH, GHOST_DX, GRID_BOX, GRID_BOX_SEL, GRID_COLS, GRID_DX, GRID_X0, __set_ICON_AUTO_DEFAULT, __set_ICON_AUTO_GAIN, __set_ICON_AUTO_RGB, IDLE_FADE_COLS, ITEM_ABOVE_Y, ITEM_BELOW_Y, ITEM_PITCH, ITEM_SPINE_Y, MEDIA_MODES, SPINE_X, applyIconColorVar, autoLogHTML, consoleBadge, dimTo, drillX, dropMedia, esc, fitArtRatio, iconHTML, isUserContent, itemIcon, labelHTML, resetLabel, setPlayerIconTint, spineNow, __set_spineNow, watchArtLoading, watchArtRatio } from "./xmb-shared.js";
 import { GameConfirm, GameInfo, GameMenu } from "./gamemenu.js";
 import { IconChooser, UserInfo } from "./usermenus.js";
-import { Input, call } from "./api.js";
+import { Input, call, logLine } from "./api.js";
 import { PhotoViewer } from "./photoviewer.js";
 import { SECTION_MODES, SectionMethods } from "./sections.js";
 import { VideoPlayer } from "./videoplayer.js";
@@ -31,10 +31,41 @@ import { MediaMethods } from "./xmb-media.js";
 import { UserMethods } from "./xmb-users.js";
 import { BrowserMethods } from "./xmb-browser.js";
 import { TrophyMethods, notify } from "./trophies.js";
+import { bigEnough, swapPicture } from "./prescale.js";
 import { SteamFriendMethods } from "./steamfriends.js";
 
 // A row closes 0.6 of its distance every 1/30 s (the console's lists, frame by frame): e^(-t / 65.2 ms)
 const SMOOTH_TAU = (1000 / 30) / Math.log(1 / 0.6);
+// (a row's own pictures, carried over when it's drawn anew going back: _keepPics)
+const DRILL_PICS = "img.art-img, img.item-avatar";
+// (the parent list's other rows, faint beside an opened list: styles.css .item-ghost)
+const GHOST_OPACITY = "0.22";
+// A row's picture (its frame: styles.css .art-frame) and avatar growing as the row is chosen, or shrinking as
+// it's left. Grown by their own size, laid out at every step, their edges landed on whole pixels -- both
+// edges, so their size went by two pixels at a time, at uneven moments as the growing slowed down, and every
+// step drew the whole picture anew (a shift in a detailed or blocky picture) --. Now each one takes its new
+// size at once and is drawn by the page at every size in between, frame by frame, with a transform (_growTick:
+// no pixel snapping in between, no graphics-card layer to hand back at the end), on the same curve and for
+// as long as its own way of growing (0.24 s ease; 0.45 s cubic-bezier(.16,1,.3,1) in the lists that scroll as
+// the console's). At rest its size and place are on whole pixels (styles.css --px2), so it's drawn as sharp
+// as ever; it's handed back the moment what's left of its way is under a quarter of a pixel of the screen.
+const GROW_PICS = ":scope > .art-frame, :scope > img.item-avatar:not(.item-photo)";
+const GROW_MS = 240;
+// (a CSS timing function as a function of time 0..1: ease, linear, ease-in, ease-out, ease-in-out, cubic-bezier())
+function easeFn(css) {
+  const named = { ease: [0.25, 0.1, 0.25, 1], linear: [0, 0, 1, 1], "ease-in": [0.42, 0, 1, 1], "ease-out": [0, 0, 0.58, 1], "ease-in-out": [0.42, 0, 0.58, 1] };
+  const m = /cubic-bezier\(([^)]*)\)/.exec(css || "");
+  const p = m ? m[1].split(",").map(Number) : named[String(css || "ease").trim()] || named.ease;
+  const [x1, y1, x2, y2] = p.length === 4 && p.every(isFinite) ? p : named.ease;
+  const bx = (t) => 3 * (1 - t) * (1 - t) * t * x1 + 3 * (1 - t) * t * t * x2 + t * t * t;
+  const by = (t) => 3 * (1 - t) * (1 - t) * t * y1 + 3 * (1 - t) * t * t * y2 + t * t * t;
+  return (x) => {
+    if (x <= 0) return 0; if (x >= 1) return 1;
+    let lo = 0, hi = 1, t = x;
+    for (let k = 0; k < 30; k++) { t = (lo + hi) / 2; if (bx(t) < x) lo = t; else hi = t; }
+    return by(t);
+  };
+}
 export class Xmb {
   constructor(audio, wave, cbs) {
     this.audio = audio; this.wave = wave; this.cbs = cbs;
@@ -199,9 +230,15 @@ export class Xmb {
   // reuseGames: the game library read last time (nothing in it changed, as
   // after a theme change), instead of reading it again
   async _buildColumns({ reuseGames = false } = {}) {
+    const t0 = performance.now();
     this.mediaMode ||= { music: "all", photo: "all", video: "all" };
-    const games = reuseGames && this._lastGames ? this._lastGames : await call("scan_library");
-    this._lastGames = games;
+    // (the games read once, at the start, once signed in -- not before: the Log In screen doesn't
+    // show them --; after that the list read last: Sort By / Group Content look for changes)
+    // (at the start: only the Games folder's game folders, as Group Content reads them -- scan_library's
+    // "folders" --; the source folders are looked through by Game Recognition, in Settings)
+    const games = this.locked ? (this._lastGames || [])
+      : (reuseGames || this._gamesRead) && this._lastGames ? this._lastGames : await call("scan_library", { mode: "folders" });
+    if (!this.locked) { this._lastGames = games; this._gamesRead = true; }
     this._loadDetected();
     const users = await this._buildColumn("users");
     if (this.locked) { this.columns = [users]; return; }
@@ -212,6 +249,7 @@ export class Xmb {
     for (const id of BASE_COLUMNS) cols.push(await this._buildColumn(id, games));
     // (custom sections from System Settings > Sections go where they were placed)
     this.columns = await this._withSections(cols);
+    logLine("info", `menus built: ${this.columns.length} columns, ${games.length} games, ${Math.round(performance.now() - t0)} ms`);
   }
   // One column built on its own, so a change to one column (a new sort
   // order, a playlist, a user's picture...) only rebuilds that column instead
@@ -248,7 +286,7 @@ export class Xmb {
         ...await this._mediaSectionItems("video"),
       ] };
       case "game": {
-        if (!games) games = this._lastGames || await call("scan_library");
+        if (!games) games = this._lastGames || await call("scan_library", { mode: "folders" });
         return { id: "game", label: "Game", icon: "tex_game.png", items: this._gameItems(games) };
       }
       case "network": return { id: "network", label: "Network", icon: "icon_network.png", items: [
@@ -293,6 +331,13 @@ export class Xmb {
   // it's still locked, so the tick only shows once the menu can really be used
   // (not a second loading, on the clock, after it)
   async _runLocked(act, title, fn, after = null) {
+    // (a theme change -- an option pressed again while the menus are being drawn for the last one,
+    // Theme Folders turned on and off --: done after what's running, never left out -- its option
+    // was saved already, the menus were left as they were, the folders as one setting showed,
+    // the option the other --; anything else asked meanwhile is left out, as before)
+    if (this._preloadState === "loading" && act === "theme") {
+      while (this._preloadState === "loading") await new Promise((r) => setTimeout(r, 100));
+    }
     if (this._preloadState === "loading") return undefined;
     this._preloadState = "loading"; this._preloadAct = act; this._preloadTitle = title;
     this._preloadDone = 0; this._preloadTotal = 0;
@@ -522,7 +567,8 @@ export class Xmb {
         const setopt = (x) => x && x.icon && x.icon.sys === "icon_setting_item.png" && this.columns?.[this.selCat]?.id === "settings";
         if (setopt(it)) el.classList.add("item-setopt");
         el.innerHTML = `${itemIcon(it)}<img class="drill-arrow" src="./assets/icons/system/arrow_left.png" alt="">`;
-        this.$items.appendChild(el); lvl._anchorEl = el; watchArtRatio(el);
+        // (its picture still loading: the loading icon, as in the list)
+        this.$items.appendChild(el); lvl._anchorEl = el; watchArtLoading(el, this._secFlat()); watchArtRatio(el);
         // (a game -- in Trophy Collection, in its Game Settings --: its wide picture; the arrow
         // 45 px past its right edge, as the console's, never over it; placed again once its
         // picture has loaded and taken its width)
@@ -537,8 +583,8 @@ export class Xmb {
             if (j === lvl.sel || Math.abs(j - lvl.sel) > 10 || o.kind === "playercard" || o.kind === "friendcard") return;
             const g = document.createElement("div");
             g.className = "item item-ghost" + (setopt(o) ? " item-setopt" : "");
-            g.innerHTML = itemIcon(o); watchArtRatio(g);
-            this.$items.appendChild(g); lvl._ghosts.push({ j, el: g });
+            g.innerHTML = itemIcon(o);
+            this.$items.appendChild(g); lvl._ghosts.push({ j, el: g }); watchArtLoading(g, this._secFlat()); watchArtRatio(g);
           });
         }
       }
@@ -607,18 +653,29 @@ export class Xmb {
   // scrolling through doesn't load every one); the others back to small copies
   _coverSwap(lvl) {
     clearTimeout(this._coverT);
-    const set = (it, url) => { const img = it._el && it._el.querySelector(".art-img"); if (img && url && img.getAttribute("src") !== url) img.src = url; };
+    // (each picture swapped with nothing else shown meanwhile, and at its chosen size from the
+    // start -- prescale.js swapPicture --: a cover never goes blank or changes twice as it's
+    // chosen or left, the first time through a folder too, when the copies are still being made)
+    const set = (it, url, still) => { const img = it._el && it._el.querySelector(".art-img"); if (img && url && img.getAttribute("src") !== url && img._swapTo !== url) swapPicture(img, url, still); };
     // (songs a few rows away go back to their small copies; the ones next to
     // the selection keep what they have, so going back and forth costs nothing)
-    lvl.items.forEach((it, j) => { if (Math.abs(j - lvl.sel) > 3 && it._el && it.kind === "music" && it.icon && it.icon.full) set(it, it.icon.art); });
+    lvl.items.forEach((it, j) => { if (Math.abs(j - lvl.sel) > 3 && it._el && it.kind === "music" && it.icon && it.icon.full) set(it, it.icon.art, () => Math.abs(lvl.items.indexOf(it) - lvl.sel) > 3); });
     const cur = lvl.items[lvl.sel];
     if (!cur || cur.kind !== "music" || !cur.icon || !cur.icon.full) return;
+    const mine = () => this._level() === lvl && lvl.items[lvl.sel] === cur;
     this._coverT = setTimeout(() => {
-      if (this._level() !== lvl || lvl.items[lvl.sel] !== cur) return;
-      // (loaded first, then swapped in: the small copy stays until then, never a blank)
-      const pre = new Image(); pre.decoding = "async";
-      pre.onload = () => { if (lvl.items[lvl.sel] === cur) set(cur, cur.icon.full); };
-      pre.src = cur.icon.full;
+      if (!mine()) return;
+      const img = cur._el && cur._el.querySelector(".art-img");
+      const go = () => {
+        if (!mine()) return;
+        // (its small copy -- 480 px -- already as big as the cover is shown chosen: the full
+        // cover would show nothing more, only change the picture a moment after it's chosen)
+        if (img && img.getAttribute("src") === cur.icon.art && bigEnough(img)) return;
+        set(cur, cur.icon.full, mine);
+      };
+      // (its small copy still being made -- the first time --: looked at once it's there)
+      if (img && img.getAttribute("src") === cur.icon.art && !(img.complete && img.naturalWidth)) img.addEventListener("load", go, { once: true });
+      else go();
     }, 140);
   }
   _makeItemEl(lvl, it, j) {
@@ -737,6 +794,25 @@ export class Xmb {
       // between two, its name, details and picture each drawn to the nearer one, the row came to
       // rest a pixel off one way, then the other, as its last step of the way crossed the middle)
       const dpr = window.devicePixelRatio || 1, onPx = (v) => Math.round(v * dpr) / dpr;
+      // (the rows chosen or left now: their pictures as they're drawn -- one growing, where it has got to --,
+      // then their new size taken at once: GROW_PICS)
+      const grow = [];
+      lvl.items.forEach((it, j) => {
+        const el = it._el;
+        if (!el || el.classList.contains("fresh") || !el.isConnected || el.classList.contains("item-card")) return;
+        if (el.classList.contains("sel") === (j === sel && !it._held)) return;
+        // (one put at its new size at once on purpose -- the chosen row coming back from a list, _drill --)
+        for (const p of el.querySelectorAll(GROW_PICS)) if (p.style.transition !== "none") grow.push({ p });
+      });
+      for (const g of grow) {
+        const r = g.p.getBoundingClientRect(); g.w = r.width; g.h = r.height; g.tr = g.p.style.transition;
+        // (its own way of growing here: the first of its transitions' durations and curves)
+        const cs = getComputedStyle(g.p);
+        const d = parseFloat(String(cs.transitionDuration).split(",")[0]);
+        g.ms = isFinite(d) && d > 0 ? d * 1000 : GROW_MS;
+        g.ease = String(cs.transitionTimingFunction).split(/,(?![^(]*\))/)[0].trim() || "ease";
+      }
+      for (const g of grow) { g.p.style.transition = "none"; g.p.style.transform = ""; }
       lvl.items.forEach((it, j) => {
         if (!it._el) return;
         const isSel = j === sel;
@@ -746,8 +822,10 @@ export class Xmb {
         it._el.classList.toggle("sel", lit);
         it._el.style.left = `${onPx(isCard ? sx - (isSel ? CARD_X : CARD_COMPACT_X) * w : sx)}px`;
         it._el.style.top = `${onPx(tops[j])}px`;
-        // every non-selected row is drawn at the same dim level (as in the refs)
-        dimTo(it._el, lit ? "1" : "0.55");
+        // every non-selected row is drawn at the same dim level (as in the refs); a friend's card
+        // row only in its parts (its name, status mark and line under it: styles-friends.css), its
+        // avatar and ring at full strength as the console's (capture BF84E470)
+        dimTo(it._el, lit || isCard ? "1" : "0.55");
         it._el.style.zIndex = isSel ? "5" : "1";
         // songs / photos / videos / games: a title too long for the screen
         // scrolls (marquee) instead of running off the edge
@@ -800,6 +878,21 @@ export class Xmb {
           }
         }
       });
+      // (each one drawn from the size it was drawn at to its new one, frame by frame: GROW_PICS, _growTick)
+      if (grow.length) {
+        const now = grow.map((g) => g.p.getBoundingClientRect());
+        const t0 = performance.now();
+        grow.forEach((g, k) => {
+          // (its own way of changing size back, for the next change not made here)
+          g.p.style.transition = g.tr;
+          if (!g.w || !g.h || !now[k].width || !now[k].height) { this._growing?.delete(g.p); return; }
+          const sx = g.w / now[k].width, sy = g.h / now[k].height;
+          if (!isFinite(sx) || !isFinite(sy) || (Math.abs(sx - 1) * now[k].width * dpr < 0.25 && Math.abs(sy - 1) * now[k].height * dpr < 0.25)) { this._growing?.delete(g.p); return; }
+          (this._growing ||= new Map()).set(g.p, { sx, sy, w: now[k].width, h: now[k].height, t0, ms: g.ms, ease: easeFn(g.ease) });
+          g.p.style.transform = `scale(${sx}, ${sy})`;
+        });
+        if (this._growing?.size && !this._growRaf) this._growRaf = requestAnimationFrame(() => this._growTick());
+      }
     });
     this._refreshDetail(w, h);
   }
@@ -1018,9 +1111,11 @@ export class Xmb {
 
   _drill(it, synced = false) {
     // Trophy Collection: the trophy sync first (trophies.js), then this again
-    if (it.trophyRoot && !synced) { this.audio.play("enter", 0.6); this._trophyEnter(it); return; }
+    // (the menu held, with the loading clock, until it opens or its loading screen shows: _activate's
+    // promise, _trackBusy)
+    if (it.trophyRoot && !synced) { this.audio.play("enter", 0.6); return this._trophyEnter(it); }
     // Account Games: the accounts' games read first (steamfriends.js)
-    if (it.acctGames && !synced) { this.audio.play("enter", 0.6); this._acctGamesEnter(it); return; }
+    if (it.acctGames && !synced) { this.audio.play("enter", 0.6); return this._acctGamesEnter(it); }
     // childrenFn lets a submenu compute its items fresh each time it opens (used
     // by Saved Presets, which changes as presets are added/removed).
     const children = it.childrenFn ? it.childrenFn.call(this) : it.children;
@@ -1060,19 +1155,41 @@ export class Xmb {
   _drillSnap() {
     const pos = (el) => el && el.isConnected ? { left: el.style.left, top: el.style.top, opacity: el.style.opacity } : null;
     const active = this.levels[this.levels.length - 1];
-    const snap = { active, anchors: new Map(), ghosts: new Map(), items: new Map(), cats: new Map(), old: [] };
+    const snap = { active, anchors: new Map(), ghosts: new Map(), items: new Map(), cats: new Map(), old: [], pics: new Map() };
+    // (the pictures the rows we may go back to already show, loaded and drawn: see _drillAnim)
+    const pics = (it, el) => { const v = [...el.querySelectorAll(DRILL_PICS)].filter((im) => im.complete && im.naturalWidth); if (v.length) snap.pics.set(it, v); };
     for (const lvl of this.levels) {
-      if (lvl !== active && lvl._anchorEl) snap.anchors.set(lvl, pos(lvl._anchorEl));
-      if (lvl !== active && lvl._ghosts) for (const g of lvl._ghosts) snap.ghosts.set(lvl.items[g.j], pos(g.el));
+      if (lvl !== active && lvl._anchorEl) { snap.anchors.set(lvl, pos(lvl._anchorEl)); pics(lvl.items[lvl.sel], lvl._anchorEl); }
+      if (lvl !== active && lvl._ghosts) for (const g of lvl._ghosts) { snap.ghosts.set(lvl.items[g.j], pos(g.el)); pics(lvl.items[g.j], g.el); }
     }
     if (active) for (const it of active.items) if (it && it._el && it._el.isConnected) { snap.items.set(it, pos(it._el)); snap.old.push(it._el); }
     (this.columns || []).forEach((c) => { if (c._el) snap.cats.set(c, pos(c._el)); });
     return snap;
   }
+  // A row drawn anew takes the picture (the <img> itself, loaded and drawn) of the same item
+  // shown before, where it's the same picture: it shows at once.
+  _keepPics(el, olds) {
+    if (!el || !olds || !olds.length) return;
+    for (const nw of el.querySelectorAll(DRILL_PICS)) {
+      const src = nw.getAttribute("src"); if (!src || (nw.complete && nw.naturalWidth)) continue;
+      const i = olds.findIndex((o) => o.getAttribute("src") === src && o.className === nw.className);
+      if (i < 0) continue;
+      const old = olds.splice(i, 1)[0];
+      old.setAttribute("style", nw.getAttribute("style") || ""); if (!nw.getAttribute("style")) old.removeAttribute("style");
+      nw.replaceWith(old);
+      const host = old.parentElement;
+      if (host) {
+        host.classList.remove("art-loading"); host.querySelectorAll(":scope > .art-spin, :scope > .art-flat").forEach((n) => n.remove());
+        if (host.matches(".art-frame:not(.vid-thumb):not(.photo-thumb)") && !old.classList.contains("disc-img")) {
+          host._iconAr = [old.naturalWidth, old.naturalHeight]; if (!host._previewOn) fitArtRatio(host, old.naturalWidth, old.naturalHeight);
+        }
+      }
+    }
+  }
   _drillAnim(snap, dir) {
     if (!snap || !this.$items) return;
     const w = this.root.clientWidth;
-    const moved = [];
+    const moved = [], still = [], sized = [];
     // (an element put where it was, then let go: it moves to its new place)
     const from = (el, p, dx = 0, opacity = null, stay = false) => {
       if (!el || !p || !p.left) return;
@@ -1082,6 +1199,10 @@ export class Xmb {
       el.style.left = `${(parseFloat(p.left) || 0) + dx}px`; el.style.top = p.top;
       el.style.opacity = opacity != null ? opacity : p.opacity;
     };
+    // (a row becoming one of the faint icons beside the opened list -- styles.css .item-ghost, 3/4 the
+    // size --, or one of them a row again: its size changing as it moves, from the size it was drawn
+    // at, never at once -- the rows not chosen jumped smaller as the list opened, bigger as it closed)
+    const grow = (el, s0) => { el.style.transform = `translate(-50%, -50%) scale(${s0})`; sized.push(el); };
     const active = this.levels[this.levels.length - 1];
     // the chosen category moves with the menu; the others fade where they are
     (this.columns || []).forEach((c, i) => {
@@ -1096,7 +1217,10 @@ export class Xmb {
         from(lvl._anchorEl, snap.anchors.get(lvl) || (lvl === snap.active ? snap.items.get(lvl.items[lvl.sel]) : null));
         if (lvl._ghosts) for (const g of lvl._ghosts) {
           const it = lvl.items[g.j];
-          from(g.el, snap.ghosts.get(it) || snap.items.get(it));
+          const was = snap.ghosts.get(it);
+          from(g.el, was || snap.items.get(it));
+          // (a row of the list just opened from: from its own size)
+          if (!was && snap.items.get(it)) grow(g.el, 1);
         }
       }
     }
@@ -1108,8 +1232,16 @@ export class Xmb {
           // the list we're back in: its rows come back from the left
           const isSel = it === active.items[active.sel];
           const p = isSel ? snap.anchors.get(active) : snap.ghosts.get(it);
-          if (p) from(it._el, p, 0, isSel ? null : "0");
+          // (from the faint icon it was beside the list we leave, as faint: not from nothing --
+          // every row but the chosen one went away for a moment, until its fading in began)
+          if (p) { from(it._el, p, 0, isSel ? null : GHOST_OPACITY); if (!isSel) grow(it._el, 0.75); }
           else if (!isSel && it._el.style.left) from(it._el, { left: it._el.style.left, top: it._el.style.top }, -0.04 * w, "0");
+          // (its picture at its chosen size at once, as the row it came back from had it: drawn
+          // first as a row not chosen, it grew from the smaller size -- a game's banner jumping)
+          if (isSel) for (const fr of it._el.querySelectorAll(".art-frame")) { fr.style.transition = "none"; still.push(fr); }
+          // (its picture: the one already drawn beside the list we leave, not loaded and drawn anew --
+          // a row with nothing in it for a moment, its loading icon turning)
+          this._keepPics(it._el, snap.pics.get(it));
         } else {
           // the list just opened: in from the right
           const L = it._el.style.left, T = it._el.style.top;
@@ -1122,9 +1254,19 @@ export class Xmb {
     // the list we left: back out to the right, fading
     const leaving = dir < 0 ? snap.old.filter((el) => !el.isConnected) : [];
     for (const el of leaving) { el.style.transition = "none"; this.$items.appendChild(el); el.style.pointerEvents = "none"; }
-    if (!moved.length && !leaving.length) return;
+    if (!moved.length && !leaving.length) { if (still.length) { void this.$items.offsetWidth; for (const fr of still) fr.style.transition = ""; } return; }
     void this.$items.offsetWidth;
+    for (const fr of still) fr.style.transition = "";
     for (const [el, L, T, O] of moved) { el.style.transition = ""; if (L != null) { el.style.left = L; el.style.top = T; } el.style.opacity = O; }
+    // (with the rows' own movement, and the size along with it: styles.css .item-sizing -- a class, so
+    // the list's own ways of moving still apply when it's moved up or down meanwhile: set on the row's
+    // own style, it put a slide of its own on top of the system's movement, sluggish to its place)
+    for (const el of sized) {
+      el.classList.add("item-sizing");
+      el.style.transform = "";
+      clearTimeout(el._sizedT);
+      el._sizedT = setTimeout(() => el.classList.remove("item-sizing"), 320);
+    }
     for (const el of leaving) {
       el.style.transition = "";
       el.style.left = `${(parseFloat(el.style.left) || 0) + 0.06 * w}px`; el.style.opacity = "0";
@@ -1136,7 +1278,7 @@ export class Xmb {
     const it = this._level().items[this._level().sel];
     if (!it) return;
     switch (it.kind) {
-      case "drill": this._drill(it); break;
+      case "drill": return this._drill(it);
       case "game": this.audio.play("enter", 0.6); if (it.appMode) this._launchApp(it.game); else this._launch(it.game); break;
       case "user":
         // logged in: the user who's logged in asks to log out, another one asks to switch
@@ -1215,6 +1357,27 @@ export class Xmb {
     this._busyPump();
     return r;
   }
+  // Something slow while a menu, a dialog, the Photo Viewer or the Internet Browser is open (a song the
+  // music keys started, on a drive waking up): after a moment the clock alone at the top right, its
+  // hands going round, over whatever is shown, until it's done; nothing waits for it
+  _clockWait(r) {
+    if (!r || typeof r.then !== "function") return r;
+    const job = {}; (this._waitJobs ||= new Set()).add(job);
+    const ib = this.cbs.infobox;
+    const t = setTimeout(() => {
+      if (!this._waitJobs.has(job)) return;
+      document.body.classList.add("clock-wait");
+      if (!this._waitSpin && !this._busyClock && !this._loadingOn) { this._waitSpin = true; ib && ib.startSpin(); }
+    }, 300);
+    const end = () => {
+      clearTimeout(t); this._waitJobs.delete(job);
+      if (this._waitJobs.size) return;
+      document.body.classList.remove("clock-wait");
+      if (this._waitSpin) { this._waitSpin = false; if (!this._busyClock && !this._loadingOn) ib && ib.stopSpin(); }
+    };
+    r.then(end, end);
+    return r;
+  }
   _busyWaitsForUser() {
     return !!(this.overlay || this._placing || Input.picking || this._launching || this._inGame || this._browserActive
       || this._signingIn || this._preloadState === "loading" || this.locked);
@@ -1242,10 +1405,13 @@ export class Xmb {
     if (act && act.startsWith("bgpl_del::")) { const [w, i] = act.slice(10).split("::"); return this._bgPlaylistDelete(w, parseInt(i, 10)); }
     if (act === "theme_custom_create") return this._createCustomTheme();
     if (act && act.startsWith("theme_extract::")) return this._extractTheme(act.slice("theme_extract::".length));
+    if (act && act.startsWith("theme_xpart::")) { const [part, ...k] = act.slice(13).split("::"); return this._extractThemePart(part, k.join("::")); }
+    if (act && act.startsWith("theme_rename::")) { const [kind, ...k] = act.slice(14).split("::"); return this._renameThemeSet(kind, k.join("::")); }
+    if (act && act.startsWith("theme_setdel::")) { const [kind, ...k] = act.slice(14).split("::"); return this._deleteThemeSet(kind, k.join("::")); }
+    if (act && act.startsWith("tpreset::")) { const [op, i] = act.slice(9).split("::"); return this._themePresetOp(op, parseInt(i, 10)); }
+    if (act && act.startsWith("wpreset::")) { const [op, i] = act.slice(9).split("::"); return this._wavePresetOp(op, parseInt(i, 10)); }
     if (act && act.startsWith("theme_delete::")) return this._deleteCustomTheme(act.slice("theme_delete::".length));
     if (act && act.startsWith("theme_use::")) { const [kind, ...k] = act.slice(11).split("::"); return this._themeUse(kind, k.join("::")); }
-    if (act && act.startsWith("wave_delete::")) return this._deleteWavePreset(parseInt(act.slice("wave_delete::".length), 10));
-    if (act && act.startsWith("theme_delete::")) return this._deleteThemePreset(parseInt(act.slice("theme_delete::".length), 10));
     if (act && act.startsWith("playlist_add::")) return this._editPlaylistAdd(act.slice("playlist_add::".length));
     if (act && act.startsWith("playlist_remove::")) return this._editPlaylistRemove(act.slice("playlist_remove::".length));
     if (act && act.startsWith("friend_card_edit::")) return this._friendCardMenu(parseInt(act.slice("friend_card_edit::".length), 10));
@@ -1256,6 +1422,7 @@ export class Xmb {
     if (act && act.startsWith("gmm::")) { const [, k, ...f] = act.split("::"); return this._gameMediaMenu(k, f.join("::")); }
     if (act && act.startsWith("scrape_key::")) return this._scrapeKeyEdit(act.slice("scrape_key::".length));
     if (act && act.startsWith("gm_scrape::")) return this._gameScrape(act.slice("gm_scrape::".length));
+    if (act && act.startsWith("gm_tlist::")) return this._gmTrophyList(act.slice("gm_tlist::".length));
     if (act && act.startsWith("media_rm::")) { const [k, i] = act.slice(10).split("::"); return this._mediaRemove(k, parseInt(i, 10)); }
     if (act && act.startsWith("gsrc_remove::")) return this._gsrcRemove(parseInt(act.slice("gsrc_remove::".length), 10));
     if (act && act.startsWith("gsrc_del::")) return this._gsrcDelete(act.slice("gsrc_del::".length));
@@ -1278,6 +1445,7 @@ export class Xmb {
       case "theme_save": return this._saveThemePreset();
       case "theme_reset": return this._resetThemeSettings();
       case "theme_load": return this._loadThemePreset(it && it.tpreset);
+      case "icons_reset": return this._resetIcons();
       case "inet_browser": return this._openInternet("browser");
       case "youtube": return this._openInternet("url", "https://www.youtube.com/");
       case "launch_home": if (this._homeGame) { this.audio.play("enter", 0.6); this._launch(this._homeGame); } return;
@@ -1515,6 +1683,8 @@ export class Xmb {
     this._armIdle(); this._inputAt = performance.now();
     // while Preload All Songs is running, the menu is locked: no navigation,
     // no leaving, no other action until it finishes.
+    // (a sign-in window's keyboard: in front of everything, the sign-in still waiting behind it)
+    if (this._signinKb) { this._signinKb.onInput(a); return; }
     if (this._preloadState === "loading" || this._busy || this._signingIn || this._launching) return;
     if (this.overlay) { this.overlay.onInput(a); return; }
     if (this._placing) { this._placeInput(a); return; }     // moving a section
@@ -1563,6 +1733,19 @@ export class Xmb {
   // (styles.css .item-col.smooth: no slide of their own meanwhile; their size eases the same way)
   // (every list of the XMB: the media and games, Settings, PlayStation Network, Users, your own
   // sections, Trophy Collection, the photo / video grids)
+  // the growing / shrinking pictures' next step (GROW_PICS): drawn at their size in between by a transform,
+  // handed back (no transform) once what's left is under a quarter of a pixel of the screen
+  _growTick() {
+    this._growRaf = 0;
+    const now = performance.now(), r = window.devicePixelRatio || 1;
+    for (const [p, a] of this._growing || []) {
+      const e = a.ease(Math.min(1, (now - a.t0) / a.ms));
+      const sx = a.sx + (1 - a.sx) * e, sy = a.sy + (1 - a.sy) * e;
+      if (!p.isConnected || (Math.abs(1 - sx) * a.w * r < 0.25 && Math.abs(1 - sy) * a.h * r < 0.25)) { p.style.transform = ""; this._growing.delete(p); continue; }
+      p.style.transform = `scale(${sx.toFixed(5)}, ${sy.toFixed(5)})`;
+    }
+    if (this._growing?.size) this._growRaf = requestAnimationFrame(() => this._growTick());
+  }
   _smoothList(lvl) { return !!lvl && Array.isArray(lvl.items) && lvl.items.length > 1; }
   // where each row of the list is drawn now (its place and what's left of its way there)
   _smoothSeen(lvl) {
@@ -1580,6 +1763,11 @@ export class Xmb {
       if (!was) { el._sx = el._sy = 0; continue; }
       el._sx = was[0] - (parseFloat(el.style.left) || 0); el._sy = was[1] - (parseFloat(el.style.top) || 0);
       el.style.translate = this._smoothXY(el);
+      // (moving: drawn by the graphics card as one picture -- its name, details and picture together, between
+      // pixels -- until it's at rest, _smoothRest)
+      // (not a friend's card: its name, game and comment, drawn by the page on whole pixels at every step,
+      // stay where they are -- on its own layer they were drawn another way, and moved as it was handed back)
+      if (el.style.translate && !el.classList.contains("item-card")) { el.style.willChange = "transform"; el._moving = true; } else if (el._moving) this._smoothRest(el);
       els.push(el);
     }
     if (this._smoothEndRaf) { cancelAnimationFrame(this._smoothEndRaf); this._smoothEndRaf = 0; }
@@ -1594,9 +1782,18 @@ export class Xmb {
     let moving = false;
     for (const el of this._smoothEls || []) {
       if (!el._sx && !el._sy) continue;
-      el._sx *= keep; el._sy *= keep;
+      // (a friend's card, moved a whole pixel at a time. Across it closes in twice as fast, so it's in its
+      // place well before the card stops -- slowing as fast as the move down, its last pixel across came
+      // after several frames on the one before, just as the card was stopping: the card seemed to shift
+      // sideways a moment before it rested --; down, its last 3 pixels one per frame, evenly, not at the
+      // slowing curve's uneven moments)
+      if (el.classList.contains("item-card")) {
+        const r = window.devicePixelRatio || 1, even = (v) => { const p = Math.round(v * r); return (p - Math.sign(p)) / r; };
+        el._sx = Math.abs(el._sx) * r < 3 ? even(el._sx) : el._sx * keep * keep;
+        el._sy = Math.abs(el._sy) * r < 3 ? even(el._sy) : el._sy * keep;
+      } else { el._sx *= keep; el._sy *= keep; }
       const xy = this._smoothXY(el);
-      if (!xy) { el._sx = el._sy = 0; el.style.translate = ""; }
+      if (!xy) { el._sx = el._sy = 0; el.style.translate = ""; this._smoothRest(el); }
       else { el.style.translate = xy; moving = true; }
     }
     if (moving) this._smoothRaf = requestAnimationFrame(() => this._smoothTick());
@@ -1604,20 +1801,30 @@ export class Xmb {
     // one: given back together, the last pixel slid into place again, a fraction at a time)
     else this._smoothEndRaf = requestAnimationFrame(() => { this._smoothEndRaf = 0; if (!this._smoothRaf) this._smoothEnd(); });
   }
-  // what's left of a row's way, as its translate ("" once there): in whole pixels of the screen
-  // -- not of the page, 1.25 of the screen's with Windows' display at 125% -- and there the moment
-  // what's left rounds to none. A row's name and details (drawn on whole pixels of the screen) and
-  // its picture (not) went by a pixel each their own way at every step, up and down, and the last
-  // pixel crept into place after the row seemed to have stopped
+  // what's left of a row's way, as its translate ("" once there: under a twentieth of a pixel of the
+  // screen). The row is on its own layer while it moves (_smoothFrom), so its name, details and picture
+  // move together, between pixels, at every step. (Drawn by the page, they were put on whole pixels: the
+  // name and the picture went by a pixel each their own way, and once rounded to whole pixels of the
+  // screen, the last few crept into place one at a time at uneven moments, a small jitter as it stopped.)
   _smoothXY(el) {
-    const r = window.devicePixelRatio || 1, x = Math.round(el._sx * r) / r, y = Math.round(el._sy * r) / r;
-    return x || y ? `${x.toFixed(4)}px ${y.toFixed(4)}px` : "";
+    const r = window.devicePixelRatio || 1;
+    // (a friend's card: in whole pixels of the screen, as before, there the moment what's left rounds to none)
+    if (el.classList.contains("item-card")) {
+      const x = Math.round(el._sx * r) / r, y = Math.round(el._sy * r) / r;
+      return x || y ? `${x.toFixed(4)}px ${y.toFixed(4)}px` : "";
+    }
+    return Math.abs(el._sx) * r < 0.05 && Math.abs(el._sy) * r < 0.05 ? "" : `${el._sx.toFixed(4)}px ${el._sy.toFixed(4)}px`;
+  }
+  // a row at rest: drawn by the page again
+  _smoothRest(el) {
+    el._moving = false;
+    el.style.willChange = "";
   }
   // (at rest, or something else pressed: the rows at their places, their usual slides back)
   _smoothEnd() {
     if (this._smoothRaf) { cancelAnimationFrame(this._smoothRaf); this._smoothRaf = 0; }
     if (this._smoothEndRaf) { cancelAnimationFrame(this._smoothEndRaf); this._smoothEndRaf = 0; }
-    for (const el of this._smoothEls || []) { el._sx = el._sy = 0; el.style.translate = ""; }
+    for (const el of this._smoothEls || []) { el._sx = el._sy = 0; el.style.translate = ""; this._smoothRest(el); }
     this._smoothEls = null;
     if (this.$items) this.$items.classList.remove("smooth");
   }

@@ -1,5 +1,5 @@
 // XMB: settings (the Xmb class's methods, from xmb.js; put on its prototype there)
-import { CONSOLES, FPS_CAPS, ICON_STYLES, __set_PLAYER_OWN, RESOLUTIONS, SQUARE_CTLS, applyIconColorVar, colorListFor, colorName, fmtSecs, fpsCapLabel, fpsCapOf, gameName } from "./xmb-shared.js";
+import { CONSOLES, FPS_CAPS, ICON_STYLES, __set_PLAYER_OWN, RESOLUTIONS, SQUARE_CTLS, applyIconColorVar, colorListFor, colorName, fmtSecs, fpsCapLabel, fpsCapOf, gameName, setInstantPics } from "./xmb-shared.js";
 import { FIT_MODES } from "./fit.js";
 import { ACTIONS as KEY_ACTIONS, Keybinds, codeToVk, keyLabel } from "./keybinds.js";
 import { VIRTUAL_KB, holdAccel, parseColor } from "./ui.js";
@@ -7,6 +7,9 @@ import { call, cmpNatural, noExt, stillUrl } from "./api.js";
 import { clearShades } from "./iconshade.js";
 import { forgetWaveCache, moveWaveCache } from "./ps3wave/wavecache.js";
 import { glassLayer } from "./glasslayer.js";
+import { setSmoothing } from "./prescale.js";
+// Theme Settings > Icons > Antialiasing: the game icons' edge smoothing in pixels, 0 (none, at first) to 2
+const aaOf = (b) => { const v = +(b?.antialiasing ?? 0); return Number.isFinite(v) ? Math.max(0, Math.min(2, v)) : 0; };
 
 // the colour settings a PS3 theme's Theme Color sets while it's in use (see xmb-themes.js _tcol)
 const THEME_COLOR_CTLS = ["bgcolor", "wavecolor", "dotcolor", "foldercolor"];
@@ -41,8 +44,11 @@ export const SettingsMethods = {
     const SI = { sys: "icon_setting_item.png" };
     const themeItems = [
       { kind: "drill", title: "PS3 Themes", icon: SI, childrenFn: this._p3tThemeItems },
+      { kind: "drill", title: "PS3 Overlays", icon: SI, childrenFn: this._ps3OverlayItems,
+          sub: "Enable/Disable PS3 Overlays after extracting them inside of a PS3 Theme's Settings menu" },
       { kind: "drill", title: "Custom Themes", icon: SI, childrenFn: this._customThemeItems },
       { kind: "drill", title: "Icon Sets", icon: SI, childrenFn: this._iconThemeItems },
+      { kind: "drill", title: "Browser Cursor", icon: SI, childrenFn: this._cursorSetItems },
       { kind: "drill", title: "Sound Effect Sets", icon: SI, childrenFn: this._soundThemeItems },
       { kind: "drill", title: "Background", icon: SI, children: [
         { kind: "drill", title: "Background", icon: SI, children: [
@@ -86,13 +92,19 @@ export const SettingsMethods = {
       { kind: "drill", title: "Icons", icon: SI, children: [
         { kind: "setting", ctl: "iconcoloron", title: "Icon Color", icon: SI, sub: "On: Make all icons share the same color." },
         { kind: "setting", ctl: "iconcolor", title: "Icon Color Pick", icon: SI },
+        { kind: "setting", ctl: "colorcolored", title: "Icon Color over Colored Icons", icon: SI,
+          sub: "On: The colored icons (Photo Gallery, PlayStation®Network, PlayStation®Plus, PlayStation®Home...) also take the Icon Color and Icon Style." },
         { kind: "setting", ctl: "iconstyle", title: "Icon Style", icon: SI },
+        { kind: "setting", ctl: "iconalpha", title: "Icon Transparency", icon: SI },
+        { kind: "setting", ctl: "themeinfoicons", title: "Theme Icons for Info Box", icon: SI },
         { kind: "setting", ctl: "reactivebg", title: "Reactive Icons over Background/Overlay", icon: SI,
           sub: "The Reactive Icon Styles effects work over Backgrounds and Overlays. This option could be very taxing on slower computers." },
+        { kind: "setting", ctl: "antialias", title: "Antialiasing", icon: SI, sub: "Smooths the edges of game icons." },
         { kind: "setting", ctl: "introicon", title: "Intro Icon", icon: SI, sub: this._introArtSub("icon") },
         { kind: "setting", ctl: "introtitle", title: "Intro Title", icon: SI, sub: this._introArtSub("title") },
         { kind: "setting", ctl: "psnstyle", title: "PlayStation®Network Icon", icon: SI },
         { kind: "setting", ctl: "homestyle", title: "PlayStation®Home", icon: SI },
+        { kind: "action", act: "icons_reset", title: "Reset to Default Icons", icon: SI },
       ] },
       { kind: "drill", title: "Text and Color", icon: SI, children: [
         { kind: "setting", ctl: "font", title: "Font", icon: SI },
@@ -147,6 +159,8 @@ export const SettingsMethods = {
       "Music Settings": [
         { kind: "setting", ctl: "music", title: "Background Music", icon: SI },
         { kind: "action", act: "bgmusic", title: "Select Background Music", icon: SI },
+        { kind: "setting", ctl: "bgmbox", title: "Background Music Box Visibility", icon: SI,
+          sub: "Show the current background song's information on the top left when available." },
         { kind: "action", act: "preload", title: "Pre-Load All Songs", icon: SI,
           sub: "Converts every song the system can't play on its own to a playable format. This is recommended before doing any music playback.",
           warn: "Warning: Once the preload starts, the system stays on this menu until the preload of all song files finishes." },
@@ -161,7 +175,9 @@ export const SettingsMethods = {
         { kind: "setting", ctl: "stillwaves", title: "Still Wave and Sparkles", icon: SI,
           sub: "This gives a performance boost to slower computers." },
         { kind: "setting", ctl: "menublur", title: "Menu Blur", icon: SI,
-          sub: "Off gives a performance boost to slower computers." },
+          sub: "Off: Gives a performance boost to slower computers." },
+        { kind: "setting", ctl: "instantpics", title: "Instant Picture Loading", icon: SI,
+          sub: "Off: Gives a performance boost to slower computers." },
       ],
       "Accessory Settings": [
         { kind: "setting", ctl: "vkb", title: "On-Screen Keyboard", icon: SI },
@@ -258,7 +274,7 @@ export const SettingsMethods = {
       if (ch.id === "__grid__") {
         const gi = files.map((f) => ({ label: noExt(f.title || f.path.split(/[\\/]/).pop()), id: f.path, thumb: stillUrl(f.path, f.cover) }));
         this.overlay = this.listPicker;
-        this.listPicker.open({ title, items: gi, grid: true, submit: "Select" }, (it) => {
+        this.listPicker.open({ title, items: gi, grid: true, submit: "Select", flat: this._secFlatOf("photo") }, (it) => {
           this.listPicker.close(); this.overlay = null;
           if (it && it.id) apply(it.id);
         }, () => { this.listPicker.close(); this.overlay = null; this._introArtMenu(which); });
@@ -318,7 +334,7 @@ export const SettingsMethods = {
     // (nothing is converted / decoded again by itself: only when you ask for
     // it, with Preload All Videos / Songs or by choosing that background again)
     if (all || category === "videos") { this._vplay = new Map(); this._noAutoConvert = true; this._applyWallpaper(); }
-    if (all || category === "decoded") { this._decoded = {}; this._applyBgMusic(true); }
+    if (all || category === "decoded") { this._decoded = {}; this._decChecked = null; this._noAutoDecode = true; this._applyBgMusic(true); }
     if (all || category === "covers" || category === "thumbs") { try { await this._refreshMediaColumns(undefined, true); } catch (e) {} }
     // (the wave's prepared start is made again, and saved, at its next start)
     if (all || category === "wave") forgetWaveCache();
@@ -337,6 +353,7 @@ export const SettingsMethods = {
   },
   _ctlValue(ctl) {
     if (ctl && ctl.startsWith("gm:")) return this._gmValue(ctl);
+    if (ctl && ctl.startsWith("gmset:")) return this._gmsetValue(ctl);
     if (ctl && ctl.startsWith("gmf:")) return this._gmfValue(ctl);
     if (ctl && ctl.startsWith("secft:")) return this._secftValue(ctl);
     if (ctl && ctl.startsWith("secfx:")) return this._secfxValue(ctl);
@@ -364,6 +381,9 @@ export const SettingsMethods = {
         return k === "green" ? "Green" : k === "blue" ? "Blue" : "Custom Color"; }
       case "iconcolor": return colorName(u?.theme?.iconColor, true);
       case "iconcoloron": return u?.theme?.iconColorAll === false ? "Off" : "On";
+      case "iconalpha": return u?.theme?.iconAlpha === false ? "Off" : "On";
+      case "themeinfoicons": return u?.theme?.themeInfoIcons === false ? "Off" : "On";
+      case "colorcolored": return u?.theme?.colorColored ? "On" : "Off";
       case "foldercoloron": return u?.theme?.folderColorAll === false ? "Off" : "On";
       case "ibshadow": return u?.theme?.infoShadow === false ? "Off" : "On";
       case "clockshadow": return u?.theme?.clockShadow === false ? "Off" : "On";
@@ -377,6 +397,7 @@ export const SettingsMethods = {
       case "bgaudio": return s?.behavior?.playAudioBackground === false ? "Off" : "On";
       case "keepsongs": return s?.behavior?.keepPreloadedSongs ? "On" : "Off";
       case "mpvisualizer": return s?.behavior?.mpVisualizer === false ? "Off" : "On";
+      case "bgmbox": return s?.behavior?.bgmBox === false ? "Off" : "On";
       case "gamenotitle": return s?.behavior?.gameHideTitle ? "On" : "Off";
       case "gameband": return s?.behavior?.gameBand === false ? "Off" : "On";
       case "keepvideos": return s?.behavior?.keepPreloadedVideos ? "On" : "Off";
@@ -401,8 +422,10 @@ export const SettingsMethods = {
       case "brightness": return `${s?.behavior?.brightness ?? 100}%`;
       case "chroma": return (u?.theme?.chromaStrength ?? 0.5).toFixed(2);
       case "vsync": return s?.behavior?.vsync === false ? "Off" : "On";
+      case "antialias": return aaOf(s?.behavior).toFixed(2);
       case "fpscap": return fpsCapLabel(s?.behavior?.fpsCap);
       case "stillwaves": return s?.behavior?.stillWaves ? "On" : "Off";
+      case "instantpics": return s?.behavior?.instantPics === false ? "Off" : "On";
       case "menublur": return MENU_BLUR.find((m) => m[0] === menuBlurOf(s?.behavior))[1];
       case "lowpower": return s?.behavior?.lowPowerMode ? "On" : "Off";
       case "vkb": return s?.behavior?.virtualKeyboard === false ? "Off" : "On";
@@ -428,6 +451,7 @@ export const SettingsMethods = {
     const u = this.user, s = this.settings;
     if (it.ctl && it.ctl.startsWith("wp:")) { this._adjustWaveParam(it, 1); return; }
     if (it.ctl && it.ctl.startsWith("gm:")) { this._gmEdit(it.ctl); return; }
+    if (it.ctl && it.ctl.startsWith("gmset:")) { this._gmsetToggle(it.ctl); return; }
     if (it.ctl && it.ctl.startsWith("gmf:")) { this._gmfAdjust(it.ctl, 1); return; }
     if (it.ctl && it.ctl.startsWith("secft:")) { this._secftAdjust(it.ctl, 1); return; }
     if (it.ctl && it.ctl.startsWith("secfx:")) { this._secfxToggle(it.ctl); return; }
@@ -457,6 +481,23 @@ export const SettingsMethods = {
       case "bgaudio": s.behavior.playAudioBackground = s.behavior.playAudioBackground === false; this.audio.playInBackground = s.behavior.playAudioBackground; this._persistSettings(); break;
       case "keepsongs": s.behavior.keepPreloadedSongs = !s.behavior.keepPreloadedSongs; this._persistSettings(); break;
       case "mpvisualizer": s.behavior.mpVisualizer = s.behavior.mpVisualizer === false; this._persistSettings(); this._syncVisualizer(); break;
+      case "bgmbox": s.behavior.bgmBox = s.behavior.bgmBox === false; this._persistSettings(); if (s.behavior.bgmBox === false && this.bgmBox) this.bgmBox.hideNow(); break;
+      // (every icon see-through, or solid: xmb-shared.js setIconSolid, from _applyThemes; the menus drawn again)
+      case "iconalpha": {
+        u.theme.iconAlpha = u.theme.iconAlpha === false; this._persistUser();
+        this._runLocked("theme", "Please wait...", () => this._applyThemes(true).catch((e) => console.warn("theme", e)))
+          .then(() => this._layoutItems(this.root.clientWidth, this.root.clientHeight));
+        break;
+      }
+      // (the themes' PlayStation®Plus, friends and message pictures in the info box and on the PSN / friend
+      // cards, or the system's: themes.js themeInfoIcons; the info box and the menus drawn again)
+      // (the colored icons drawn as the others, in the Icon Color and Icon Style: xmb-shared.js setColorColored)
+      case "colorcolored": u.theme.colorColored = !u.theme.colorColored; this._persistUser();
+        this._runLocked("theme", "Please wait...", () => this._applyThemes(true).catch((e) => console.warn("theme", e)))
+          .then(() => this._layoutItems(this.root.clientWidth, this.root.clientHeight));
+        break;
+      case "themeinfoicons": u.theme.themeInfoIcons = u.theme.themeInfoIcons === false; this._persistUser();
+        this._runLocked("theme", "Please wait...", () => this._applyThemes(true).catch((e) => console.warn("theme", e))); break;
       case "iconcoloron": {
         u.theme.iconColorAll = u.theme.iconColorAll === false; this._persistUser();
         __set_PLAYER_OWN(this.user?.theme?.iconColorAll === false); applyIconColorVar(this._pickHex());
@@ -478,7 +519,9 @@ export const SettingsMethods = {
         this._persistSettings().then(() => moveWaveCache());
         if (!s.behavior.cacheInAppDir) this.musicPlayer.freeVisuals();
         break;
-      case "music": u.musicEnabled = u.musicEnabled === false; this.audio.musicEnabled = u.musicEnabled; this._applyBgMusic(); this._persistUser(); break;
+      case "music": u.musicEnabled = u.musicEnabled === false; this.audio.musicEnabled = u.musicEnabled;
+        // (turned On: the background music box shows what plays, bgmbox.js)
+        Promise.resolve(this._applyBgMusic()).then(() => { if (u.musicEnabled && this.bgmBox) this.bgmBox.note("song"); }); this._persistUser(); break;
       case "fullscreen": s.behavior.fullscreen = !s.behavior.fullscreen; call("set_fullscreen", { enable: s.behavior.fullscreen }); this.cbs.onFullscreen && this.cbs.onFullscreen(s.behavior.fullscreen); this._persistSettings();
         setTimeout(() => this._applyResolution(), 350); break;
       case "resolution": this._cycleResolution(1); return;
@@ -504,10 +547,12 @@ export const SettingsMethods = {
       case "bufvol": this._adjustBufVol(1); return;
       case "brightness": this._adjustBrightness(1); return;
       case "chroma": this._adjustChroma(1); return;
+      case "antialias": this._adjustAntialias(1); setSmoothing(aaOf(s.behavior)); this._persistSettings(); return;
       case "vsync": s.behavior.vsync = s.behavior.vsync === false; this._persistSettings(); this._applyVsync(); break;
       case "fpscap": { const i = FPS_CAPS.indexOf(fpsCapOf(s.behavior.fpsCap));
         s.behavior.fpsCap = FPS_CAPS[(i + 1) % FPS_CAPS.length]; this._persistSettings(); this._applyPerformance(); break; }
       case "stillwaves": s.behavior.stillWaves = !s.behavior.stillWaves; this._persistSettings(); this._applyPerformance(); break;
+      case "instantpics": s.behavior.instantPics = s.behavior.instantPics === false; this._persistSettings(); this._applyPerformance(); break;
       case "menublur": { const i = MENU_BLUR.findIndex((m) => m[0] === menuBlurOf(s.behavior));
         this._setMenuBlur(MENU_BLUR[(i + 1) % MENU_BLUR.length][0]); break; }
       case "psnstyle": u.theme.psnStyle = u.theme.psnStyle === "modern" ? "original" : "modern"; this._persistUser(); this._applyPsnStyle(); break;
@@ -543,7 +588,8 @@ export const SettingsMethods = {
       this.sideMenu.open([{ label: "" }], { title: it.title, spin: { label: () => this._ctlValue(ctl), step: (d) => num.step(d),
           // the arrow on a side disappears at the minimum / maximum
           canUp: () => num.max == null || num.get() < num.max - 1e-9, canDown: () => num.min == null || num.get() > num.min + 1e-9 } },
-        () => { close(); relayout(); },
+        // (✕ keeps the number chosen -- a setting applied only then, num.keep --; ○ puts it back)
+        () => { close(); if (num.keep) num.keep(); relayout(); },
         () => { close(); if (num.get() !== before) { num.set(before); } relayout(); });
       return;
     }
@@ -595,6 +641,10 @@ export const SettingsMethods = {
       case "sfxvol": return { ...beh("sfxVolume", 100, (v) => this.audio.setSfxVolume(v / 100)), step: (d) => this._adjustSfxVol(d) };
       case "bufvol": return { ...beh("bufferingVolume", 15, (v) => this.audio.setBufferingVolume(v / 100)), step: (d) => this._adjustBufVol(d) };
       case "brightness": return { ...beh("brightness", 100, (v) => this._applyBrightness(v)), step: (d) => this._adjustBrightness(d) };
+      // (Antialiasing: up / down only change the number; the pictures are smoothed again at the one
+      // chosen once ✕ keeps it, never at the ones passed on the way)
+      case "antialias": return { min: 0, max: 2, get: () => aaOf(b), set: (v) => { b.antialiasing = Math.round(Math.max(0, Math.min(2, v)) * 100) / 100; setSmoothing(aaOf(b)); this._persistSettings(); }, step: (d) => this._adjustAntialias(d),
+        keep: () => { setSmoothing(aaOf(b)); this._persistSettings(); } };
       case "chroma": return { min: 0, max: 1, get: () => t.chromaStrength ?? 0.5, set: (v) => { t.chromaStrength = v; this._applyWallpaper(); this._persistUser(); }, step: (d) => this._adjustChroma(d) };
       case "fontsize": return { min: 0, max: 300, get: () => t.fontSize ?? 100, set: (v) => { t.fontSize = v; this._persistUser(); this._applyTextLook(); }, step: (d) => this._adjustFontSize(d) };
     }
@@ -757,6 +807,10 @@ export const SettingsMethods = {
     const cap = fpsCapOf(b.fpsCap);
     window.__xmbFpsCap = cap === "display" ? 0 : +cap;
     this.wave.setStill && this.wave.setStill(!!b.stillWaves);
+    // (Instant Picture Loading, On unless turned off: the pictures already shown kept loaded, xmb-shared.js)
+    setInstantPics(b.instantPics !== false);
+    // (Antialiasing: the media pictures' smoothing, prescale.js)
+    setSmoothing(aaOf(b));
     // Menu Blur (styles.css: body.nomenublur = Off, body.menublur-all = All)
     const mb = menuBlurOf(b);
     document.body.classList.toggle("nomenublur", mb === "off");
@@ -778,15 +832,35 @@ export const SettingsMethods = {
   // Full screen: the wave / sparkles render at the chosen resolution (scaled to
   // the screen). Window: the window's inside becomes that size. The layout is
   // all in screen-relative units, so proportions and spacing never change.
+  // Resolution: in full screen the screen itself set to it (Windows' display mode, display.rs: the
+  // whole system drawn at it; Windows' own back when the window is left or closed); one the screen
+  // doesn't offer: the screen's own, only the wave and a PS3 theme's background drawn at it, as
+  // before. Windowed: the window's size.
   _applyResolution() {
     const b = this.settings?.behavior || {};
     const m = /^(\d+)x(\d+)$/.exec(b.resolution || "");
     const fs = b.fullscreen !== false;
-    const physH = Math.max(1, window.innerHeight * (window.devicePixelRatio || 1));
-    window.__xmbRenderScale = fs && m ? Math.min(2, +m[2] / physH) : 0;
-    window.__xmbAppResH = m ? +m[2] : physH;     // the app's resolution (Original screen mode)
+    const physH = () => Math.max(1, window.innerHeight * (window.devicePixelRatio || 1));
+    const asBefore = () => { window.__xmbRenderScale = fs && m ? Math.min(2, +m[2] / physH()) : 0; };
+    asBefore();
+    window.__xmbAppResH = m ? +m[2] : physH();     // the app's resolution (Original screen mode)
     window.dispatchEvent(new Event("resize"));
+    const seq = this._resSeq = (this._resSeq || 0) + 1;
+    call("set_display_resolution", fs && m ? { width: +m[1], height: +m[2] } : { width: 0, height: 0 }).then((a) => {
+      if (seq !== this._resSeq) return;
+      // (the screen at it: everything drawn at the screen's own pixels, which are it)
+      if (a && a.at && fs && m) window.__xmbRenderScale = 0; else asBefore();
+      window.dispatchEvent(new Event("resize"));
+    }).catch(() => {});
     if (!fs && m) call("set_window_resolution", { width: +m[1], height: +m[2] }).catch(() => {});
+  },
+  // Antialiasing: 0.01 a press (held, faster), 0 to 2 -- only the number: applied and saved once
+  // it's kept (_settingNumber's keep)
+  _adjustAntialias(dir) {
+    const b = this.settings.behavior;
+    b.antialiasing = Math.max(0, Math.min(2, Math.round((aaOf(b) + dir * 0.01 * holdAccel("antialias", 25)) * 100) / 100));
+    this.audio.play("cursor_up", 0.4);
+    this._layoutItems(this.root.clientWidth, this.root.clientHeight);
   },
   _adjustBrightness(dir) {
     const b = this.settings.behavior;
@@ -833,7 +907,10 @@ export const SettingsMethods = {
     const padKeys = [];
     for (const a of PAD) for (const c of Keybinds.codesFor(a)) if (!/^Mouse/.test(c) && codeToVk(c)) padKeys.push([codeToVk(c), c, a]);
     const fsKey = Keybinds.codesFor("brfullscreen").find((c) => !/^Mouse/.test(c)) || "";
-    call("browser_set_hotkeys", { screenshotVk: code, tabKey, tabVk: codeToVk(tabKey), padKeys, fsVk: codeToVk(fsKey) }).catch(() => {});
+    // (the music keys: the background music while the browser has focus too)
+    const musicKeys = [["musicprev", "prev"], ["musicplay", "playpause"], ["musicnext", "next"]]
+      .flatMap(([a, id]) => Keybinds.codesFor(a).filter((c) => !/^Mouse/.test(c) && codeToVk(c)).map((c) => [codeToVk(c), id]));
+    call("browser_set_hotkeys", { screenshotVk: code, tabKey, tabVk: codeToVk(tabKey), padKeys, fsVk: codeToVk(fsKey), musicKeys }).catch(() => {});
     const quit = quitOn ? Keybinds.codesFor("quit").map(codeToVk).find((v) => v) || 0 : 0;
     call("set_quit_key", { vk: quit }).catch(() => {});
   },

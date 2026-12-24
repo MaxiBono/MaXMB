@@ -86,6 +86,19 @@ export class SpectrumTap {
       this.ok = true;
     } catch (e) { console.warn("Visual Player: can't read the music:", e); }
   }
+  // another element playing the music from now on (the Music Player's next song, loaded
+  // beforehand in an element of its own): routed through the same graph in place of the last one
+  attach(el) {
+    if (!this.ok || !el || el === this.el) return;
+    try {
+      (this._srcs ||= new WeakMap()).set(this.el, this.src);
+      let s = this._srcs.get(el);
+      if (!s) { s = this.ctx.createMediaElementSource(el); this._srcs.set(el, s); }
+      try { this.src.disconnect(); } catch (e) {}
+      this.src = s; this.el = el;
+      s.connect(this.ctx.destination); s.connect(this.st);
+    } catch (e) { console.warn("Visual Player: can't read the music:", e); }
+  }
   resume() { if (this.ctx && this.ctx.state !== "running") this.ctx.resume().catch(() => {}); }
   // this moment's spectrum ({ L, R }: 256 bands each)
   read() {

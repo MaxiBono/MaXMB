@@ -2,11 +2,11 @@
 // row markup helpers...), from xmb.js. Imported by xmb.js and its parts
 // (xmb-*.js).
 import { noExt, cmpText } from "./api.js";
-import { sysName, sysBase, sysUrl, themeIcon, activeThemes, P3T_FOLDER_PICS } from "./themes.js";
+import { sysName, sysBase, sysUrl, themeIcon, themeInfoIcons, activeThemes, isGifUrl, P3T_FOLDER_PICS } from "./themes.js";
 import { REAL_WAVE_DEFAULTS, REAL_PARTICLE_DEFAULTS, COMPLEX_EXTRA_DEFAULTS, COMPLEX_GRADIENT_PRESETS } from "./wavegl.js";
-import { setPlayerGlowTint } from "./playericons.js";
-import { loadedIcon } from "./iconshade.js";
-import { parseColor, colorHex, avatarSrc, isMaskAvatar, isStockAvatar, avatarFillStyle, avatarSlotAttrs } from "./ui.js";
+import { setPlayerGlowTint, setPlayerIconSolid } from "./playericons.js";
+import { loadedIcon, loadIconImage } from "./iconshade.js";
+import { parseColor, colorHex, avatarSrc, isMaskAvatar, isStockAvatar, avatarFillStyle, avatarSlotAttrs, artWait } from "./ui.js";
 
 
 // Icon Style choices (Theme Settings), in the order they're listed
@@ -526,6 +526,31 @@ export function applyIconColorVar(hex) {
   root.setProperty("--icon-alpha", String(c.a));
 }
 
+// Icons > Icon Transparency (On to begin with): Off, every icon drawn fully solid, nothing seen
+// through it -- the system's, an Icon Set's, a PS3 theme's or a Custom Theme's, a custom section's
+// picture, the media players' buttons (the full-colour marks below are pictures, never
+// see-through). Each icon marked .cust-solid: shaded as solid glass ("|solid" in its shading's
+// name, iconshade.js), drawn by the reactive glass with nothing seen through it (glasslayer.js), and
+// where the CSS draws it (the Flat style, an icon outside the menu, one not shaded yet) its
+// see-through parts made solid by #icon-solid (styles-players.css). xmb-themes.js _applyThemes.
+let ICON_SOLID = false;
+export const iconSolid = () => ICON_SOLID;
+export function setIconSolid(on) {
+  ICON_SOLID = !!on;
+  document.documentElement.classList.toggle("icon-solid", ICON_SOLID);
+  if (ICON_SOLID && !document.getElementById("icon-solid")) {
+    const ns = "http://www.w3.org/2000/svg";
+    const svg = document.createElementNS(ns, "svg");
+    svg.setAttribute("width", "0"); svg.setAttribute("height", "0"); svg.style.position = "absolute";
+    // (every alpha raised by the same amount: the faintest of the system's icons -- about 55 %
+    // where it's solid-looking -- made solid, the soft edges kept soft, as an Icon Set's solid
+    // copies are made: xmb-themes.js _solidIconUrls)
+    svg.innerHTML = `<filter id="icon-solid" color-interpolation-filters="sRGB"><feComponentTransfer><feFuncA type="linear" slope="1.85"/></feComponentTransfer></filter>`;
+    document.body.appendChild(svg);
+  }
+  setPlayerIconSolid(ICON_SOLID);
+}
+
 // Icons that are full-colour brand marks (rendered as-is, never tinted).
 export const COLORED = new Set(["status_select.png", "item_tex_ps3game_folder.png", "store.png", "whatsnew.png", "ps_plus.png", "psn_sphere.png", "tex_psn.png", "pshome.png", "mychannels.png", "photo_gallery.png", "signin.png", "signup.png"]);
 
@@ -540,6 +565,53 @@ export function mask(icon) {
   return `-webkit-mask-image:url('${url}');mask-image:url('${url}')`;
 }
 export const maskUrl = (url) => `-webkit-mask-image:url('${url}');mask-image:url('${url}')`;
+// Icons > Icon Color over Colored Icons: the colored pictures (Photo Gallery, PlayStation®Network,
+// PlayStation®Plus, PlayStation®Home...: COLORED, a theme's own for them too) drawn as the other icons
+// are, in the Icon Color (Icon Color off: their own colours) with the Icon Style (Off to begin with: as
+// they are, only glowing with the Glow styles). The game folders' picture stays as it is: Folder Color.
+let COLOR_COLORED = false;
+export function setColorColored(on) { COLOR_COLORED = !!on; }
+const colorMasked = (name) => COLOR_COLORED && name !== "item_tex_ps3game_folder.png";
+// (in the Icon Color: the picture's glyph -- prepColoredGlyphs --, so what's drawn on it stays seen;
+// Icon Color off: the picture itself, in its own colours)
+function coloredMaskHTML(name, url, extra = "") {
+  const ic = "ic-" + name.replace(/\.[a-z0-9]+$/i, "");
+  const u = (!PLAYER_OWN && CC_GLYPHS.get(url)) || url;
+  return themePicHTML({ url: u, key: `cc:${u}`, file: name, opts: { iconColor: !PLAYER_OWN, iconStyle: true, iconAlpha: !ICON_SOLID } }, name, `colormask ${ic} ${extra}`);
+}
+// A colored picture's glyph, for the Icon Color: a full-colour picture used as an icon's shape alone
+// is a flat silhouette (What's New: a plain square, PlayStation®Network's sphere without its logo);
+// its glyph keeps how light each part of it is (its darkest part faint, its lightest solid), so what's
+// drawn on it shows in the Icon Color as the system's icons' lines do. Made once for each picture.
+const CC_GLYPHS = new Map();
+export async function prepColoredGlyphs(urls) {
+  await Promise.all([...new Set(urls)].filter((u) => u && !CC_GLYPHS.has(u) && !isGifUrl(u)).map(async (u) => {
+    try {
+      const img = await loadIconImage(u);
+      const w = img.naturalWidth || img.width, h = img.naturalHeight || img.height;
+      const cv = document.createElement("canvas"); cv.width = w; cv.height = h;
+      const cx = cv.getContext("2d", { willReadFrequently: true });
+      cx.drawImage(img, 0, 0);
+      const id = cx.getImageData(0, 0, w, h), d = id.data;
+      const lum = (i) => (0.2126 * d[i] + 0.7152 * d[i + 1] + 0.0722 * d[i + 2]) / 255;
+      let lo = 1, hi = 0;
+      for (let i = 0; i < d.length; i += 4) if (d[i + 3] >= 128) { const l = lum(i); if (l < lo) lo = l; if (l > hi) hi = l; }
+      const span = hi - lo > 0.05 ? hi - lo : 1;
+      for (let i = 0; i < d.length; i += 4) {
+        const k = 0.3 + 0.7 * Math.min(1, Math.max(0, (lum(i) - lo) / span));
+        d[i] = d[i + 1] = d[i + 2] = 255; d[i + 3] = Math.round(d[i + 3] * k);
+      }
+      cx.putImageData(id, 0, 0);
+      const blob = await new Promise((r) => cv.toBlob(r, "image/png"));
+      if (blob) CC_GLYPHS.set(u, URL.createObjectURL(blob));
+    } catch (e) { /* (not loaded: drawn from the picture itself) */ }
+  }));
+}
+export const coloredPicUrls = () => [...COLORED].filter((n) => n !== "item_tex_ps3game_folder.png").concat(["signing_in.png"]).flatMap((n) => [sysUrl(n), sysBase(n)])
+  .concat([ART_PICS["yt-art"], ART_PICS["home-art"]].map((n) => sysBase(n)), [sysUrl(ART_PICS["home-art"])]);
+// The colored pictures drawn as a game's wide art (TV/Video Services' YouTube, PlayStation®Home's Modern
+// icon), by their frame's class: with Icon Color over Colored Icons, drawn as icons too (itemIcon)
+const ART_PICS = { "yt-art": "youtube.png", "home-art": "pshome_modern.png" };
 export function iconHTML(name, extra = "") {
   if (!name) return `<span class="sysicon ${extra}"></span>`;
   // a picture of the user's own (custom sections): shown whole, as it is
@@ -568,25 +640,49 @@ export function iconHTML(name, extra = "") {
     // per-icon class (ic-<basename>) so specific colour icons can override the
     // uniform colour-icon scale to match their section reference exactly
     const ic = "ic-" + name.replace(/\.[a-z0-9]+$/i, "");
+    if (colorMasked(name)) {
+      // (Sign In: its two pictures, each drawn as an icon, in a box of their own)
+      if (name === "signin.png") return `<span class="colormask ${ic} signin-pair ${extra}">${coloredMaskHTML(name, sysUrl(name), "si-a")}${coloredMaskHTML("signing_in.png", sysUrl("signing_in.png"), "si-b")}</span>`;
+      return coloredMaskHTML(name, sysUrl(name), extra);
+    }
     // Sign In: while chosen, its picture changes smoothly to "Signing In"
     if (name === "signin.png") return `<span class="sysicon coloricon ${ic} signin-pair ${extra}"><img class="si-a" src="${esc(sysUrl(name))}" alt=""><img class="si-b" src="${esc(sysUrl("signing_in.png"))}" alt=""></span>`;
-    // (an Icon Theme / PS3 theme can have its own picture for it too)
-    return `<img class="sysicon coloricon ${ic} ${extra}" src="${esc(sysUrl(name))}" alt="">`;
+    // (an Icon Theme / PS3 theme can have its own picture for it too; the game folders' only with Theme
+    // Folders on, as the Game column's folders)
+    return `<img class="sysicon coloricon ${ic} ${extra}" src="${esc(sysUrl(name, name === "item_tex_ps3game_folder.png"))}" alt="">`;
   }
   // a theme's own picture for this icon (PS3 theme / Icon Theme), drawn as
   // that theme's Icon Color / Icon Style options say
   const t = themeIcon(name);
-  if (t) {
-    // (an Icon Set's Transparency off: its pictures are already made solid
-    // (see _solidIconUrls), shaded as solid glass and not faded like the others)
-    const so = t.opts.iconAlpha === false ? " cust-solid" : "";
-    const c = t.opts.iconColor !== false, s = t.opts.iconStyle !== false, u = esc(t.url), k = esc(`${t.key}|${t.file}${so ? "|solid" : ""}`);
-    if (c && s) return `<span class="sysicon${so} ${extra}" data-sys="${name}" data-tsrc="${u}" data-tkey="${k}" style="${maskUrl(u)}"></span>`;
-    if (c) return `<span class="sysicon custmask cust-flat${so} ${extra}" style="${maskUrl(u)}"></span>`;
-    if (s) return `<span class="sysicon themeown${so} ${extra}" data-sys="${name}" data-tsrc="${u}" data-tkey="${k}" data-own="1" style="${maskUrl(u)};--tsrc:url('${u}')"></span>`;
-    return `<img class="sysicon customicon${so} ${extra}" src="${u}" alt="">`;
-  }
-  return `<span class="sysicon ${extra}" data-sys="${name}" style="${mask(name)}"></span>`;
+  if (t) return themePicHTML(t, name, extra);
+  return `<span class="sysicon${ICON_SOLID ? " cust-solid" : ""} ${extra}" data-sys="${name}" style="${mask(name)}"></span>`;
+}
+// The info box's and the PSN / friend cards' icons (PlayStation®Plus, friends, message): a theme's own
+// picture only with Icons > Theme Icons for Info Box on, drawn in the Icon Color and Icon Style as
+// chosen (not an Icon Set's own Icon Effects), PlayStation®Plus in its own colours with the Icon Style,
+// as the system's; else the system's own (`own`: its HTML when it isn't the system's mask, clock.js).
+export function infoIconHTML(name, extra = "", own = null) {
+  name = sysName(name);
+  const t = themeInfoIcons() ? themeIcon(name) : null;
+  if (COLORED.has(name) && colorMasked(name)) return coloredMaskHTML(name, t ? t.url : sysBase(name), extra);
+  if (COLORED.has(name)) return `<img class="sysicon coloricon ic-${name.replace(/\.[a-z0-9]+$/i, "")} ${extra}" src="${esc(t ? t.url : sysBase(name))}" alt="">`;
+  if (t) return themePicHTML({ ...t, opts: { iconColor: !PLAYER_OWN, iconStyle: true, iconAlpha: !ICON_SOLID } }, name, extra);
+  return own || `<span class="sysicon${ICON_SOLID ? " cust-solid" : ""} ${extra}" data-sys="${name}" style="${mask(name)}"></span>`;
+}
+// A picture drawn as an icon, as a theme's are (`t`: { url, key, file, opts: { iconColor, iconStyle,
+// iconAlpha } }): the info box's friends icon (clock.js), the system's own or a theme's
+export function themePicHTML(t, name, extra = "") {
+  // (an Icon Set's Transparency off: its pictures are already made solid
+  // (see _solidIconUrls), shaded as solid glass and not faded like the others)
+  const so = t.opts.iconAlpha === false ? " cust-solid" : "";
+  // (an animated GIF: never shaded by the Icon Style, which draws one still frame; in the Icon
+  // Color its moving shape, or as it is)
+  const gif = isGifUrl(t.url);
+  const c = t.opts.iconColor !== false, s = t.opts.iconStyle !== false && !gif, u = esc(t.url), k = esc(`${t.key}|${t.file}${so ? "|solid" : ""}`);
+  if (c && s) return `<span class="sysicon${so} ${extra}" data-sys="${name}" data-tsrc="${u}" data-tkey="${k}" style="${maskUrl(u)}"></span>`;
+  if (c) return `<span class="sysicon custmask cust-flat${so} ${extra}" style="${maskUrl(u)}"></span>`;
+  if (s) return `<span class="sysicon themeown${so} ${extra}" data-sys="${name}" data-tsrc="${u}" data-tkey="${k}" data-own="1" style="${maskUrl(u)};--tsrc:url('${u}')"></span>`;
+  return `<img class="sysicon customicon${so} ${extra}" src="${u}" alt="">`;
 }
 // Shared friends-section card markup. The avatar sits in its own slot OUTSIDE the
 // masked card (the card punches a transparent square hole so the app background
@@ -740,8 +836,11 @@ export function cardHTML({ cls, color, avatar, msg, name, game, level, indicator
   const showMbox = ind === "none" ? true : (ind === "sent_request" ? false : !!hasMbox);
   const mboxN = ind === "none" ? 1 : (mboxNum ?? 1);
   const showPlus = ind !== "none" && !!hasPlus;
-  const plusBadge = showPlus ? `<div class="fc-plus"><img src="./assets/icons/system/ps_plus.png" alt=""></div>` : "";
-  const mboxBadge = showMbox ? `<div class="fc-mbox"><img src="./assets/icons/theme/icon_mbox.png" alt=""><span class="fc-badge-num">${esc(String(mboxN))}</span></div>` : "";
+  // (drawn as the menu's icons: the message icon in the Icon Color, Icon Style and Icon Transparency
+  // -- a theme's own picture for it when it has one --, PlayStation®Plus in its own colours, glowing
+  // with the Glow styles)
+  const plusBadge = showPlus ? `<div class="fc-plus">${infoIconHTML("ps_plus.png")}</div>` : "";
+  const mboxBadge = showMbox ? `<div class="fc-mbox"><span class="fc-mbox-pic" style="${mboxFit()}">${infoIconHTML("icon_mbox.png")}</span><span class="fc-badge-num">${esc(String(mboxN))}</span></div>` : "";
   // The full card (coloured rectangle + bubble + trophy) only shows when this
   // item is selected (hovered); otherwise the compact form (framed avatar +
   // name + game) is shown. The two states are switched entirely in CSS.
@@ -759,7 +858,8 @@ export function cardHTML({ cls, color, avatar, msg, name, game, level, indicator
       // (a picture still being fetched: the loading icon, turning, in its place -- no picture yet)
       ? `<div class="fc-avslot av-wait av-pending"><img class="fc-av" alt=""><div class="fc-glass"></div></div>`
       : (() => { const src = avatarSrc(avatar), sa = avatarSlotAttrs(src), st = isStockAvatar(avatar);
-        return `<div class="fc-avslot av-wait${sa.cls}"><img class="fc-av${st ? " fc-stock" : ""}" style="${avatarFillStyle(src)}" src="${src}" alt=""><div class="fc-glass"></div></div>`; })()}
+        // (shown before this session -- Instant Picture Loading --: no loading icon, it's there at once)
+        return `<div class="fc-avslot${picKnown(src) ? "" : " av-wait"}${sa.cls}"><img class="fc-av${st ? " fc-stock" : ""}" style="${avatarFillStyle(src)}" src="${src}" alt=""><div class="fc-glass"></div></div>`; })()}
     <div class="fc-name">${dot}<span class="fc-nm mq">${esc(name)}</span></div>
     ${info}
   </div>`;
@@ -827,19 +927,45 @@ export function dropMedia(el) {
   for (const img of el.querySelectorAll("img")) { const u = img.getAttribute("src"); if (u && !/^(\.\/)?assets\//.test(u) && !(img.complete && img.naturalWidth)) img.removeAttribute("src"); }
   for (const v of el.querySelectorAll("video")) { if (v.getAttribute("src")) { v.removeAttribute("src"); try { v.load(); } catch (e) {} } }
 }
+// The rows' own pictures already shown this session (game icons, avatars, a custom section's
+// pictures, covers...): their shape, and the last few hundred kept loaded. A row made again --
+// going to another section and back, its rows are made anew -- shows its picture at once, in its
+// shape: never the loading icon nor its frame changing shape after, as if it were loading for the
+// first time (the webview doesn't keep the app's own files cached, so they were read again).
+const PIC_ROWS = "img.art-img, img.ff-thumb, img.item-avatar, img.ic-pic, img.cust-img, img.secpic, img.customicon, img.fc-av";
+const PIC_SEEN = new Map();   // url -> [width, height, kept <img>]
+const PIC_KEEP = 300;
+// (the app's own pictures too for the cards' avatars: the stock ones, which also waited each time)
+function picUrl(img) { const u = img && img.getAttribute("src"); return u && (!/^(\.\/)?assets\//.test(u) || img.classList.contains("fc-av")) && !/^data:/.test(u) ? u : null; }
+/** A picture's address shown before this session (Instant Picture Loading On). */
+export function picKnown(url) { return INSTANT_PICS && !!url && PIC_SEEN.has(url); }
+// (Power Save Settings > Instant Picture Loading, On unless turned off: Off, nothing kept -- each
+// picture loads again, as before, using less memory --)
+let INSTANT_PICS = true;
+export function setInstantPics(on) { INSTANT_PICS = !!on; if (!INSTANT_PICS) PIC_SEEN.clear(); }
+function notePic(img) {
+  if (!INSTANT_PICS) return;
+  const u = picUrl(img); if (!u || !img.naturalWidth) return;
+  PIC_SEEN.delete(u);
+  // (a copy of its own, from the same address, kept loaded: the row's own is emptied when its row
+  // goes, dropMedia; a new one from the same address is then there at once)
+  const keep = new Image(); keep.decoding = "async"; keep.src = u;
+  PIC_SEEN.set(u, [img.naturalWidth, img.naturalHeight, keep]);
+  if (PIC_SEEN.size > PIC_KEEP) PIC_SEEN.delete(PIC_SEEN.keys().next().value);
+}
+/** A picture of a row shown before this session: [width, height], or null. */
+export function picSeen(img) { if (!INSTANT_PICS) return null; const u = picUrl(img); const v = u && PIC_SEEN.get(u); return v ? [v[0], v[1]] : null; }
+if (typeof document !== "undefined") document.addEventListener("load", (e) => { const t = e.target; if (t && t.tagName === "IMG" && t.matches && t.matches(PIC_ROWS)) notePic(t); }, true);
 export function watchArtLoading(root, flat = null) {
   root.querySelectorAll("img.art-img, img.ff-thumb, img.item-avatar").forEach((img) => {
     if (img.complete && img.naturalWidth) return;
+    // (shown before this session: it's there in a moment, without the loading icon)
+    if (picSeen(img)) { img.decoding = "sync"; return; }
     // the app's own pictures (default icons…) are loaded at start: no loading
     // icon for them (avatars get one while they load)
     if (!img.classList.contains("item-avatar") && /^(\.\/)?assets\//.test(img.getAttribute("src") || "")) return;
-    const host = img.parentElement; if (!host) return;
-    img.decoding = "async";
-    host.classList.add("art-loading");
-    if (!host.querySelector(".art-spin")) host.insertAdjacentHTML("beforeend", `<img class="art-spin" src="./assets/icons/system/loading_icon.png" alt="">`
-      + (flat ? `<span class="art-flat" style="--flat:url('${flat}')"></span>` : ""));
-    const done = () => { host.classList.remove("art-loading"); host.querySelectorAll(".art-spin, .art-flat").forEach((n) => n.remove()); };
-    img.addEventListener("load", done, { once: true }); img.addEventListener("error", done, { once: true });
+    // (one that can't be shown keeps the loading icon: never the broken picture sign, ui-core.js artWait)
+    artWait(img, flat);
   });
 }
 // Game icons come square (1:1) or wide (16:9): the icon's frame takes the
@@ -861,7 +987,11 @@ export function watchArtRatio(root) {
   for (const img of root.querySelectorAll(".art-frame:not(.vid-thumb):not(.photo-thumb) > img.art-img:not(.disc-img)")) {
     const fr = img.parentElement;
     const fit = () => { fr._iconAr = [img.naturalWidth, img.naturalHeight]; if (!fr._previewOn) fitArtRatio(fr, img.naturalWidth, img.naturalHeight); };
-    if (img.complete && img.naturalWidth) fit(); else img.addEventListener("load", fit, { once: true });
+    if (img.complete && img.naturalWidth) { fit(); continue; }
+    // (shown before this session: its shape at once, not once it's loaded again)
+    const seen = picSeen(img);
+    if (seen) { fr._iconAr = seen; if (!fr._previewOn) fitArtRatio(fr, seen[0], seen[1]); }
+    img.addEventListener("load", fit, { once: true });
   }
 }
 // A theme's folder picture (Theme Folders) fitted like the system's: themes
@@ -918,7 +1048,6 @@ const _themeScale = new Map();
 // A theme's pictures let go of (xmb-themes.js, 10 s after it's no longer used):
 // their measurements go too; `live`: the keys of the themes still in use
 // (what's kept, for checking)
-export const folderFitInfo = () => ({ boxes: _ffBoxes.size, scales: _themeScale.size });
 export function forgetFolderFits(gone, live) {
   for (const u of gone || []) _ffBoxes.delete(u);
   for (const k of [..._themeScale.keys()]) if (!live || !live.has(k)) _themeScale.delete(k);
@@ -942,6 +1071,33 @@ function themeFolderScale(key) {
   if (fills.length >= 5) { fills.sort((a, b) => a - b); f = Math.max(0.75, Math.min(1.33, fills[fills.length >> 1] / SYS_ICON_FILL)); }
   if (!missing) _themeScale.set(key, f);
   return f;
+}
+// The message icon beside a friend / PSN card (friendCardHTML): kept in its container -- the room
+// the system's own icon takes in its box (its solid part: 33-95 x 42-85 of 128) --, so a theme's
+// picture, whatever its size in its own picture, never comes out bigger than the system's, over
+// the PlayStation®Plus mark above it or the number under it: its visible part (solid, as a theme's
+// folders are measured: opaqueBox) made as big as fits in that room, centred, and everything seen
+// of it kept inside the box. The system's own: as it is. Not loaded yet: the whole picture in the room.
+const MBOX_ROOM = { x0: 33 / 128, x1: 95 / 128, y0: 42 / 128, y1: 85 / 128 };
+function mboxFit() {
+  const t = themeInfoIcons() ? themeIcon("icon_mbox.png") : null;
+  if (!t) return "inset:0";
+  let b = _ffBoxes.get(t.url);
+  if (b === undefined) { const img = loadedIcon(t.url); if (img) { b = opaqueBox(img); _ffBoxes.set(t.url, b); } }
+  if (!b) b = { w: 1, h: 1, x0: 0, y0: 0, x1: 1, y1: 1, all: { x0: 0, y0: 0, x1: 1, y1: 1 } };
+  const R = MBOX_ROOM, rw = R.x1 - R.x0, rh = R.y1 - R.y0, A = b.all, pct = (v) => `${(v * 100).toFixed(3)}%`;
+  const bw = b.x1 - b.x0, bh = b.y1 - b.y0;
+  const s = Math.min(rw / bw, rh / bh, 1 / (A.x1 - A.x0), 1 / (A.y1 - A.y0));
+  let px0 = R.x0 + (rw - bw * s) / 2, py0 = R.y0 + (rh - bh * s) / 2;
+  // (moved back inside the box where what's around its solid part would leave it)
+  const ax0 = px0 - (b.x0 - A.x0) * s, ax1 = px0 + (A.x1 - b.x0) * s, ay0 = py0 - (b.y0 - A.y0) * s, ay1 = py0 + (A.y1 - b.y0) * s;
+  if (ax0 < 0) px0 -= ax0; else if (ax1 > 1) px0 -= ax1 - 1;
+  if (ay0 < 0) py0 -= ay0; else if (ay1 > 1) py0 -= ay1 - 1;
+  // (a square about the picture, as an icon's box always is: the Icon Style's shaded picture is a
+  // square with the picture in its middle -- in a box of the picture's own shape, a wide or tall one
+  // came out as small as the box's short side; the Flat style's mask, as big as the picture)
+  const pw = b.w * s, ph = b.h * s, q = Math.max(pw, ph);
+  return `left:${pct(px0 - b.x0 * s + (pw - q) / 2)};top:${pct(py0 - b.y0 * s + (ph - q) / 2)};width:${pct(q)};height:${pct(q)}`;
 }
 function folderFit(url, kind, hasThumb, scale = 1) {
   const sys = FF_SYS[kind === "music" ? "music" : kind === "photo" ? "photo" : "wide"];
@@ -983,7 +1139,14 @@ function folderFit(url, kind, hasThumb, scale = 1) {
 export function itemIcon(it) {
   if (it.kind === "game" || (it.icon && it.icon.gameArt)) {
     const art = it.icon.art;
-    return `<div class="art-frame${it.icon.artCls ? " " + it.icon.artCls : ""}">${art ? `<img class="art-img${it.icon.disc ? " disc-img" : ""}" src="${art}" alt="">` : ""}</div>`;
+    // (YouTube, PlayStation®Home's Modern icon: with Icon Color over Colored Icons, in the Icon Color with the
+    // Icon Style as the other colored icons, filling the same frame)
+    const cc = art && ART_PICS[it.icon.artCls] && colorMasked(ART_PICS[it.icon.artCls]);
+    if (cc) return `<div class="art-frame ${it.icon.artCls} cc-art">${coloredMaskHTML(ART_PICS[it.icon.artCls], art, "art-mask")}</div>`;
+    // (a game's icon -- its row, Game Settings > Game Information's --: game-icon, the only pictures
+    // Display Settings > Antialiasing smooths, prescale.js)
+    const gi = it.kind === "game" || it.icon.gameIcon ? " game-icon" : "";
+    return `<div class="art-frame${it.icon.artCls ? " " + it.icon.artCls : ""}${gi}">${art ? `<img class="art-img${it.icon.disc ? " disc-img" : ""}" src="${art}" alt="">` : ""}</div>`;
   }
   // media grouping folder (Folders.zip): the NORMAL folder graphic sits behind
   // the first item's cover/thumbnail; if that first item has no thumbnail, the

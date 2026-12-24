@@ -18,7 +18,8 @@ export const PLAYER_ICON_SEL = [
   ".mp2-btn .mpi", ".mp2-st", ".vp-st", ".vp-st-rep", ".vp-st-num", ".vp-filmicon", ".vp-box img", ".vp-arrows img",
   ".vp-ssbtn", ".vp-gup", ".vp-gdn", ".pv-box img", ".pv-ss img", ".pv-cam",
 ].join(", ");
-const ROOTS = ["musicplayer", "mediaview"];
+// (and the background music box's button, bgmbox.js)
+const ROOTS = ["musicplayer", "mediaview", "bgmbox"];
 
 let STYLE = "glass";
 // the Icon Color put on the players' icons (#icon-tint; null: their own colours)
@@ -104,10 +105,26 @@ export function playerIconSrc(img, src, st = STYLE) {
   const sh = playerShade(st);
   if (!sh) return null;
   if (sh === "flat") return flatten(img, src);
-  // (in its own colours, so its inside stays; the Icon Color comes after)
-  return shadeIcon(img, [1, 1, 1], `p:${src}`, sh, true, true);
+  // (in its own colours, so its inside stays; the Icon Color comes after; Icons > Icon Transparency
+  // Off: as solid glass)
+  return shadeIcon(img, [1, 1, 1], `p:${src}${SOLID ? "|solid" : ""}`, sh, true, true);
+}
+// Icons > Icon Transparency Off (xmb-shared.js setIconSolid): the pictures shaded as glass are
+// drawn as solid glass (the players' own pictures are solid already)
+let SOLID = false;
+export function setPlayerIconSolid(on) {
+  if (SOLID === !!on) return;
+  SOLID = !!on;
+  for (const id of ROOTS) styleIn(document.getElementById(id));
+  warmNow();
 }
 
+// the picture this file put on an icon (psh), so the change isn't taken for the player's own; the
+// player's picture itself put back (a style that shows them as they are) isn't marked: the player
+// putting that same picture there again later is its own (a Pause button made Play and then Pause
+// again was otherwise left alone, its picture kept as the Play it had been: the background music
+// box's button stayed Pause after Play, an Icon Style changed while it showed Pause)
+function mark(el, put, src) { if (put === src) delete el.dataset.psh; else el.dataset.psh = put; }
 function styleOne(el) {
   if (!el || el.tagName !== "IMG") return;
   const cur = el.getAttribute("src") || "";
@@ -120,10 +137,10 @@ function styleOne(el) {
     if (!el.isConnected || el.dataset.psrc !== src) return;
     const u = playerIconSrc(img, src);
     const want = u || src;
-    if (el.getAttribute("src") !== want) { el.dataset.psh = want; el.setAttribute("src", want); }
+    if (el.getAttribute("src") !== want) { mark(el, want, src); el.setAttribute("src", want); }
   };
   if (!playerShade(STYLE)) {
-    if (cur !== src) { el.dataset.psh = src; el.setAttribute("src", src); }
+    if (cur !== src) { mark(el, src, src); el.setAttribute("src", src); }
     if (GLOWS.has(STYLE)) { const im = loadedIcon(src); if (im) setGlow(el, im, src); else loadIconImage(src).then((i) => { if (el.isConnected && el.dataset.psrc === src) setGlow(el, i, src); }).catch(() => {}); }
     else el.style.removeProperty("--pg-c");
     return;
@@ -181,7 +198,24 @@ export function setPlayerIconStyle(st) {
   if (!GLOWS.has(STYLE)) _edges.clear();
   watch(); pulse();
   for (const id of ROOTS) styleIn(document.getElementById(id));
+  warmNow();
 }
+// Pictures a player shows the moment something happens (the background music box's buttons: a
+// music key's), loaded and drawn in the style in use beforehand -- and again in each new style --,
+// so they're there at once: the first time one was needed it showed late (read from the disk,
+// then redrawn), or not at all before the box went away. `list()`: their pictures now (an icon
+// set's or the system's).
+const _warm = new Set();
+function warmNow() {
+  for (const list of _warm) {
+    let srcs = []; try { srcs = list() || []; } catch (e) {}
+    for (const src of srcs) {
+      if (!src) continue;
+      loadIconImage(src).then((img) => { try { playerIconSrc(img, src); if (GLOWS.has(STYLE)) iconEdge(img, src); } catch (e) {} }).catch(() => {});
+    }
+  }
+}
+export function warmPlayerIcons(list) { _warm.add(list); warmNow(); }
 /** The Icon Color put on the players' icons changed (xmb-shared.js setPlayerIconTint): the glows follow. */
 export function setPlayerGlowTint(c) {
   const k = c ? `${c.r},${c.g},${c.b}` : "", was = TINT ? `${TINT.r},${TINT.g},${TINT.b}` : "";

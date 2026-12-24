@@ -83,7 +83,7 @@ function at(tab, s) {
   return tab[tab.length - 1][1];
 }
 
-const BG_LAYERS = ["p3tbg", "wallpaper", "bgtint", "overlay"];
+const BG_LAYERS = ["p3tbg", "p3tov", "wallpaper", "bgtint", "overlay"];
 const WAVE_LAYERS = ["wavegl", "wave"];
 
 // onSound(seconds): the boot sound has started (its length); onSkip(): skipped

@@ -37,8 +37,10 @@ fn lock<T>(m: &Mutex<T>) -> std::sync::MutexGuard<'_, T> { m.lock().unwrap_or_el
 pub fn trophy(app: &AppHandle, set: &TrophySet, t: &Trophy) {
     crate::log::line("INFO", "trophies", &format!("trophy won: \"{}\" ({}): its pop-up {}", short(&t.name), short(&set.title),
         if crate::focus::in_game() { "over the game" } else { "in the menus" }));
+    // (a collection's: the title of its game it's in)
+    let game = set.parts.iter().find(|p| t.id.starts_with(&format!("{}:", p.id))).map(|p| p.title.as_str()).unwrap_or(&set.title);
     push(app, json!({ "kind": "trophy", "name": t.name, "grade": t.grade, "icon": t.icon, "src": t.src,
-        "autoPlat": t.auto_plat, "game": set.title, "folder": set.folder, "id": t.id }));
+        "autoPlat": t.auto_plat, "game": game, "folder": set.folder, "id": t.id }));
 }
 
 fn short(s: &str) -> String { s.chars().take(80).collect() }

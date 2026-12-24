@@ -430,10 +430,12 @@ pub fn cache_cover(path: &Path, cache_dir: &Path, ffmpeg: Option<&Path>) -> Opti
             let ckey = bytes_hash(&data);
             let name = format!("cov_{ckey:016x}.{ext}");
             let f = cache_dir.join(&name);
-            if !f.exists() && fs::write(&f, &data).is_err() {
+            // (written whole or not at all: the system closing while a cover was written left a cut
+            // picture, taken for the song's cover from then on)
+            if !f.exists() && crate::paths::write_whole(&f, &data).is_err() {
                 return None;
             }
-            let _ = fs::write(&ptr, name.as_bytes());
+            let _ = crate::paths::write_whole(&ptr, name.as_bytes());
             // (a "no cover" noted before, without FFmpeg, no longer holds: a
             // left-over marker hid the cover found now whenever FFmpeg was missing)
             let _ = fs::remove_file(&none_noff);
@@ -774,3 +776,165 @@ pub fn media_item(p: &Path, kind: &str, ffmpeg: Option<&Path>, in_root: bool) ->
 }
 
 
+
+// ---- media://: the songs, videos and pictures from disk, read off the window's thread ----------
+// (Tauri's own asset:// reads its files on the thread that draws the window -- WebView2 asks it
+// there --: a read that waits -- a drive waking up, a busy disk, a whole big file asked without a
+// range -- held the whole window, the menus stopping and jumping on after, as at a background
+// song's change. This one answers from a thread of its own: lib.rs, the "media" scheme.)
+
+/// The most sent for one range asked (the player asks again for the rest).
+pub const MEDIA_CHUNK: u64 = 2 * 1024 * 1024;
+/// A file's answer to a request: (status, headers, body). head: only its headers; range: the
+/// Range header asked with ("bytes=a-b", "bytes=a-", "bytes=-n"; the first range only).
+pub fn media_serve(path: &Path, head: bool, range: Option<&str>) -> (u16, Vec<(&'static str, String)>, Vec<u8>) {
+    use std::io::{Read, Seek, SeekFrom};
+    let mut hd: Vec<(&'static str, String)> = vec![("Access-Control-Allow-Origin", "*".into()), ("Access-Control-Expose-Headers", "content-range, content-length, accept-ranges".into()), ("Accept-Ranges", "bytes".into())];
+    let Ok(mut f) = fs::File::open(path) else { return (404, hd, Vec::new()) };
+    let len = f.metadata().map(|m| m.len()).unwrap_or(0);
+    // (its kind: by its first bytes, else its name -- as Tauri's asset:// does --)
+    let mut magic = vec![0u8; len.min(8192) as usize];
+    let _ = f.read_exact(&mut magic);
+    let mime = tauri::utils::mime_type::MimeType::parse_with_fallback(&magic, &path.to_string_lossy(), tauri::utils::mime_type::MimeType::OctetStream);
+    hd.push(("Content-Type", mime));
+    let parsed = range.and_then(|r| parse_range(r, len));
+    if range.is_some() && parsed.is_none() && len > 0 {
+        hd.push(("Content-Range", format!("bytes */{len}")));
+        return (416, hd, Vec::new());
+    }
+    match parsed {
+        Some((start, end)) => {
+            let end = end.min(start + MEDIA_CHUNK - 1).min(len.saturating_sub(1));
+            let n = end + 1 - start;
+            hd.push(("Content-Range", format!("bytes {start}-{end}/{len}")));
+            hd.push(("Content-Length", n.to_string()));
+            if head { return (206, hd, Vec::new()); }
+            let mut buf = vec![0u8; n as usize];
+            if f.seek(SeekFrom::Start(start)).is_err() || f.read_exact(&mut buf).is_err() { return (500, hd, Vec::new()); }
+            (206, hd, buf)
+        }
+        None => {
+            hd.push(("Content-Length", len.to_string()));
+            if head { return (200, hd, Vec::new()); }
+            let mut buf = Vec::with_capacity(len as usize);
+            if f.seek(SeekFrom::Start(0)).is_err() || f.read_to_end(&mut buf).is_err() { return (500, hd, Vec::new()); }
+            (200, hd, buf)
+        }
+    }
+}
+/// "bytes=a-b" / "bytes=a-" / "bytes=-n" of a file of len bytes: (start, end), end included; None:
+/// not one that can be answered.
+fn parse_range(r: &str, len: u64) -> Option<(u64, u64)> {
+    let spec = r.trim().strip_prefix("bytes=")?.split(',').next()?.trim();
+    let (a, b) = spec.split_once('-')?;
+    if len == 0 { return None; }
+    let (start, end) = if a.trim().is_empty() {
+        let n: u64 = b.trim().parse().ok()?;
+        if n == 0 { return None; }
+        (len.saturating_sub(n), len - 1)
+    } else {
+        let s: u64 = a.trim().parse().ok()?;
+        let e: u64 = if b.trim().is_empty() { len - 1 } else { b.trim().parse().ok()? };
+        (s, e.min(len - 1))
+    };
+    (start < len && start <= end).then_some((start, end))
+}
+
+#[cfg(test)]
+mod media_proto_tests {
+    use super::*;
+    /// In a real window (WebKitGTK here; WebView2 on Windows): a song read through media:// plays,
+    /// and a page reads it with a Range of its own (CORS).
+    #[cfg(target_os = "linux")]
+    #[test]
+    fn a_song_from_media_in_a_window() {
+        if std::env::var("XMB_APP_TEST").ok().as_deref() != Some("1") { return; }
+        let d = std::env::temp_dir().join(format!("xmb_mediawin_{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        // (a 3 s WAV, 44.1 kHz mono 16-bit: 264 KB -- and a 6 MB one, more than a chunk)
+        let wav = |secs: u32| { let n = 44100 * secs; let mut v = Vec::new();
+            v.extend(b"RIFF"); v.extend((36 + n * 2).to_le_bytes()); v.extend(b"WAVEfmt "); v.extend(16u32.to_le_bytes());
+            v.extend(1u16.to_le_bytes()); v.extend(1u16.to_le_bytes()); v.extend(44100u32.to_le_bytes()); v.extend(88200u32.to_le_bytes());
+            v.extend(2u16.to_le_bytes()); v.extend(16u16.to_le_bytes()); v.extend(b"data"); v.extend((n * 2).to_le_bytes());
+            for i in 0..n { v.extend((((i as f32 * 440.0 * 6.2832 / 44100.0).sin() * 8000.0) as i16).to_le_bytes()); } v };
+        let (s1, s2) = (d.join("short song.wav"), d.join("long ñ song.wav"));
+        fs::write(&s1, wav(3)).unwrap(); fs::write(&s2, wav(70)).unwrap();
+        let mut app = crate::media_protocol(tauri::Builder::default()).any_thread().build(tauri::generate_context!()).expect("the app");
+        let (tx, rx) = std::sync::mpsc::channel::<String>();
+        let url = |p: &Path| format!("media://localhost/{}", p.to_string_lossy().bytes().map(|b| if b.is_ascii_alphanumeric() || b"-_.~".contains(&b) { (b as char).to_string() } else { format!("%{b:02X}") }).collect::<String>());
+        let js = format!(r#"(async () => {{ const r = {{}};
+            const one = (u) => new Promise((res) => {{ const a = new Audio(); a.muted = true; a.preload = "auto"; let t = setTimeout(() => res({{ err: "timeout", state: a.readyState }}), 15000);
+              a.onloadedmetadata = () => {{ a.currentTime = Math.max(0, a.duration - 1.2); a.play().catch((e) => {{}}); }};
+              a.onended = () => {{ clearTimeout(t); res({{ dur: Math.round(a.duration), ended: true }}); }};
+              a.onerror = () => {{ clearTimeout(t); res({{ err: a.error && a.error.code }}); }}; a.src = u; }});
+            r.short = await one({a:?}); r.long = await one({b:?});
+            try {{ r.blob = await one(URL.createObjectURL(await (await fetch({a:?})).blob())); }} catch (e) {{ r.blob = String(e); }}
+            r.asset = await one({a:?}.replace("media://", "asset://"));
+            try {{ const f = await fetch({b:?}, {{ headers: {{ Range: "bytes=10-19" }} }}); r.fetch = [f.status, (await f.arrayBuffer()).byteLength, f.headers.get("content-range")]; }} catch (e) {{ r.fetch = String(e); }}
+            location.href = "https://result.invalid/?" + encodeURIComponent(JSON.stringify(r)); }})()"#, a = url(&s1), b = url(&s2));
+        let w = tauri::WebviewWindowBuilder::new(&app, "mediatest", tauri::WebviewUrl::App("popup.html".into()))
+            .visible(false)
+            .on_navigation(move |u| { if u.host_str() == Some("result.invalid") { let _ = tx.send(crate::thumbs::percent_decode(u.query().unwrap_or(""))); false } else { true } })
+            .build().expect("the window");
+        let t0 = std::time::Instant::now();
+        let mut sent = false;
+        let mut got = None;
+        while t0.elapsed() < std::time::Duration::from_secs(60) {
+            #[allow(deprecated)] // (tauri 2.13: run_return suggested; the test drives the loop itself while it waits)
+            app.run_iteration(|_, _| {});
+            if !sent && t0.elapsed() > std::time::Duration::from_millis(800) { let _ = w.eval(&js); sent = true; }
+            if let Ok(r) = rx.try_recv() { got = Some(r); break; }
+            std::thread::sleep(std::time::Duration::from_millis(5));
+        }
+        let got = got.expect("an answer from the page");
+        eprintln!("media window: {got}");
+        let v: serde_json::Value = serde_json::from_str(&got).unwrap();
+        // (WebKitGTK's players can't play from any registered scheme -- asset:// neither, the same
+        // answer --: the element's own way is WebView2's, on Windows; here: the same as asset://, and
+        // the song read whole through media:// plays through)
+        assert_eq!(v["short"], v["asset"], "as asset:// here: {got}");
+        assert_eq!(v["blob"]["ended"], true, "read through media://, it plays through: {got}");
+        assert_eq!(v["fetch"][0], 206, "a page's own Range read: {got}");
+        assert_eq!(v["fetch"][1], 10);
+        let _ = w.destroy();
+        let _ = app.cleanup_before_exit();
+        let _ = fs::remove_dir_all(&d);
+    }
+    #[test]
+    fn media_files_answered_by_range() {
+        let d = std::env::temp_dir().join(format!("xmb_mediaproto_{}", std::process::id()));
+        let _ = fs::create_dir_all(&d);
+        let f = d.join("song.wav");
+        // (a WAV's header, then 5 MB: more than one chunk)
+        let mut data = b"RIFF\x24\x00\x00\x00WAVEfmt ".to_vec();
+        data.extend((0..5 * 1024 * 1024u32).map(|i| (i % 251) as u8));
+        fs::write(&f, &data).unwrap();
+        let len = data.len() as u64;
+        let h = |hd: &[(&str, String)], k: &str| hd.iter().find(|(n, _)| *n == k).map(|(_, v)| v.clone());
+        // the start, as a player asks: a chunk, its range told
+        let (st, hd, body) = media_serve(&f, false, Some("bytes=0-"));
+        assert_eq!(st, 206);
+        assert_eq!(body.len() as u64, MEDIA_CHUNK);
+        assert_eq!(h(&hd, "Content-Range").unwrap(), format!("bytes 0-{}/{len}", MEDIA_CHUNK - 1));
+        assert!(h(&hd, "Content-Type").unwrap().contains("wav"), "its kind");
+        assert_eq!(&body[..], &data[..MEDIA_CHUNK as usize]);
+        // a middle part, the end, the last bytes
+        let (st, _, body) = media_serve(&f, false, Some("bytes=1000-1999"));
+        assert!(st == 206 && body == data[1000..2000]);
+        let (_, hd, body) = media_serve(&f, false, Some(&format!("bytes={}-", len - 10)));
+        assert!(body == data[(len - 10) as usize..] && h(&hd, "Content-Range").unwrap() == format!("bytes {}-{}/{len}", len - 10, len - 1));
+        let (_, _, body) = media_serve(&f, false, Some("bytes=-7"));
+        assert_eq!(body, &data[(len - 7) as usize..]);
+        // past its end: 416; no range: all of it; HEAD: no body
+        assert_eq!(media_serve(&f, false, Some(&format!("bytes={len}-"))).0, 416);
+        let (st, hd, body) = media_serve(&f, false, None);
+        assert!(st == 200 && body.len() as u64 == len && h(&hd, "Content-Length").unwrap() == len.to_string());
+        let (st, hd, body) = media_serve(&f, true, None);
+        assert!(st == 200 && body.is_empty() && h(&hd, "Content-Length").unwrap() == len.to_string());
+        // (pages and pictures read it from another origin: allowed, as asset:// did)
+        assert_eq!(h(&hd, "Access-Control-Allow-Origin").unwrap(), "*");
+        // a file that isn't there
+        assert_eq!(media_serve(&d.join("gone.mp3"), false, Some("bytes=0-")).0, 404);
+        let _ = fs::remove_dir_all(&d);
+    }
+}

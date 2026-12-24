@@ -64,10 +64,20 @@
    passes the cursor's place, eases the same way (an exponential ease out, over 0.45 s) */
 .item-col.smooth .item, .item-col.grid.smooth .item.grid-cell { transition: opacity .3s ease; }
 .item-col.smooth .item :is(.art-frame, .item-avatar, .item-sys, .fc-root) { transition-duration: .45s; transition-timing-function: cubic-bezier(.16,1,.3,1); }
+/* (a friend's card: grown in 0.3 s, on a gentler curve, done as the card comes to rest -- by the curve above its
+   last 0.1 s grew it by fractions of a pixel after it had stopped, its name and game drawn anew at each size: a
+   tiny settle --) */
+.item-col.smooth .item.item-card .fc-root { transition-duration: .3s; transition-timing-function: cubic-bezier(.25,.8,.35,1); }
 .item-col.smooth .item .item-label.il-game { transition: opacity .35s ease, margin-left .45s cubic-bezier(.16,1,.3,1); }
 /* held Up / Down in a long list: the rows slide at an even speed (xmb.js _glideBy) */
 .item-col.glide .item, .item-col.grid.glide .item.grid-cell { transition: left .13s linear, top .13s linear, opacity .2s ease; }
 .item-col.glide.glide-fast .item, .item-col.grid.glide.glide-fast .item.grid-cell { transition: none; }
+/* (a row still easing its size back from a faint icon -- styles.css .item-sizing -- moved up or down in
+   those ways: only its size keeps its own easing; with the row's own slide on top of the system's
+   movement, the list went sluggishly to its place right after coming back from a menu) */
+.item-col.smooth .item.item-sizing { transition: opacity .3s ease, transform 0.28s cubic-bezier(.34,1,.42,1); }
+.item-col.glide .item.item-sizing { transition: left .13s linear, top .13s linear, opacity .2s ease, transform 0.28s cubic-bezier(.34,1,.42,1); }
+.item-col.glide.glide-fast .item.item-sizing { transition: transform 0.28s cubic-bezier(.34,1,.42,1); }
 .item-col.grid .item.grid-cell .art-frame.photo-thumb { display: flex; align-items: center; justify-content: center;
   aspect-ratio: auto; background: none; box-shadow: none; overflow: visible; transition: width .2s ease, height .2s ease; }
 .item-col.grid .item.grid-cell .art-frame.photo-thumb .art-img { max-width: none; max-height: none; object-fit: fill;
@@ -100,6 +110,8 @@ body.in-game > :not(#fadeblack) { visibility: hidden !important; }
 #lockbox { position: fixed; inset: 0; z-index: 60; display: none; align-items: center; justify-content: center;
   background: rgba(0,0,0,0.45); color: #fff; }
 #lockbox.show { display: flex; }
+/* (a sign-in window in the browser's panel: its screen around it, not the "Please wait" box) */
+body.signin-open #lockbox { display: none !important; }
 #lockbox .lb-panel { min-width: 34vw; max-width: 52vw; padding: 2.4vh 2.2vw; border-radius: 0.6vh;
   background: rgba(10,10,10,0.82); border: 1px solid rgba(255,255,255,0.25); box-shadow: 0 1vh 3vh rgba(0,0,0,0.35); }
 #lockbox .lb-title { font-size: var(--title-size, 2.94vh); font-weight: 600; line-height: 3.6vh; animation: xmbLabelGlow 3.4s ease-in-out infinite; }
@@ -123,7 +135,7 @@ body.nomenublur .form, body.nomenublur .form.show, body.nomenublur .loading, bod
 
 /* Hide HUD (F10): only the background stays (the wave, the theme / wallpaper,
    the selected item's background); everything else fades out until F10 again */
-body.hud-off > :not(#p3tbg):not(#wallpaper):not(#bgtint):not(#overlay):not(#wavegl):not(#wave):not(#xmb):not(#dim):not(#fadeblack):not(#intro):not(script):not(.shot-flash):not(.shot-toast),
+body.hud-off > :not(#p3tbg):not(#p3tov):not(#wallpaper):not(#bgtint):not(#overlay):not(#wavegl):not(#wave):not(#xmb):not(#dim):not(#fadeblack):not(#intro):not(script):not(.shot-flash):not(.shot-toast),
 body.hud-off #xmb > :not(.bg-layer) {
   opacity: 0 !important;
   pointer-events: none !important;
@@ -175,6 +187,13 @@ body.boot-loading #infobox { z-index: 95; }
 body.clock-loading #infobox .ib-min { animation: ibClockSpin 0.9s linear infinite; transform-box: view-box; transform-origin: 20px 20px; }
 body.clock-loading #infobox .ib-hour { animation: ibClockSpin 10.8s linear infinite; transform-box: view-box; transform-origin: 20px 20px; }
 @keyframes ibClockSpin { from { transform: rotate(0deg); } to { transform: rotate(360deg); } }
+/* a song the music keys started taking more than a moment (a drive waking up) while a menu, a
+   dialog, the Photo Viewer or the Internet Browser is open: the clock alone at the top right over
+   them, its hands going round (xmb.js _clockWait) */
+body.clock-wait #infobox { visibility: visible !important; z-index: 96; }
+body.clock-wait.browser-open #infobox .ib-clock, body.clock-wait.browser-open #infobox .ib-clock * { visibility: visible !important; }
+body.clock-wait:is(.menu-open, .browser-open, :has(.mediaview.show)) #infobox :is(.ib-dt, .ib-profile) { opacity: 0 !important; }
+body.clock-wait:is(.menu-open, .browser-open, :has(.mediaview.show)) #infobox .ib-box { border-color: transparent !important; box-shadow: none !important; background-color: transparent !important; }
 
 /* a custom section's own picture as its category icon: shown whole in its own
    shape (never stretched or cut), like a photo used as a User's avatar: the
@@ -191,7 +210,7 @@ body.clock-loading #infobox .ib-hour { animation: ibClockSpin 10.8s linear infin
    a small canvas inside the icon; once it's there it takes the place of the
    icon's plain glass picture */
 #xmb .sysicon.lg-live, #xmb .sysicon.ig-glow { position: relative; }
-#xmb .sysicon.lg-on { background: none !important; }
+:is(#xmb, #infobox) .sysicon.lg-on { background: none !important; }
 .sysicon > .lg-canvas { position: absolute; inset: 0; width: 100%; height: 100%; pointer-events: none; }
 /* a custom section's picture (.custwrap) drawn by the glass layer: the glass
    takes the place of the picture and its gloss */
@@ -203,30 +222,32 @@ body.clock-loading #infobox .ib-hour { animation: ibClockSpin 10.8s linear infin
    with the icon itself cut out, 1.6 x the icon's box, so it never shows
    through the glass. Pulsating: all icons glow and dim together, in step with
    the selected title (xmb.js syncs them) */
-:root[data-glow] #xmb .sysicon.ig-glow::before {
+:root[data-glow] :is(#xmb, #infobox) .sysicon.ig-glow::before {
   content: ""; position: absolute; left: 50%; top: 50%; width: 160%; height: 160%; transform: translate(-50%, -50%);
   background: rgb(var(--glow-c, var(--glow-rgb, 255,255,255)));
   -webkit-mask: var(--glow-mask) center / 100% 100% no-repeat; mask: var(--glow-mask) center / 100% 100% no-repeat;
   opacity: 0.45; pointer-events: none; transition: opacity .3s ease; }
 :root[data-glow] #xmb :is(.item, .cat).sel > .sysicon.ig-glow::before { opacity: 1; }
+/* (a chosen friend card's message icon glows as a chosen icon does) */
+:root[data-glow] #xmb .item.sel .fc-root .sysicon.ig-glow::before { opacity: 1; }
 @keyframes iconGlowPulse { 0%, 100% { opacity: 0.3; } 50% { opacity: 1; } }
-:root[data-istyle="glasspulse"] #xmb .sysicon.ig-glow::before { animation: iconGlowPulse 3.4s ease-in-out infinite; }
+:root[data-istyle="glasspulse"] :is(#xmb, #infobox) .sysicon.ig-glow::before { animation: iconGlowPulse 3.4s ease-in-out infinite; }
 /* (a custom section's picture can be wider or taller than square: its glow,
    made square around it, keeps its proportions) */
-:root[data-glow] #xmb .sysicon.custwrap.ig-glow::before { -webkit-mask-size: cover; mask-size: cover; }
+:root[data-glow] #xmb :is(.sysicon.custwrap, .sysicon.art-mask).ig-glow::before { -webkit-mask-size: cover; mask-size: cover; }
 /* the full-colour pictures (Photo Gallery, PlayStation®Network / Plus / Home,
    What's New...) are pictures, not shaded icons: their glow is drawn around
    their own shape, in their own border's colour (xmb.js sets --glow-c) */
 @property --cg-a { syntax: "<number>"; inherits: false; initial-value: 0.45; }
 /* (the YouTube picture of TV/Video Services and PlayStation®Home's Modern icon glow the same way) */
-:root[data-glow] #xmb :is(.coloricon, .art-frame.yt-art, .art-frame.home-art) {
+:root[data-glow] #xmb :is(.coloricon, .art-frame.yt-art:not(.cc-art), .art-frame.home-art:not(.cc-art)), :root[data-glow] #infobox .coloricon {
   --cg-a: 0.45;
   filter: drop-shadow(0 0 0.45vh rgba(var(--glow-c, var(--glow-rgb, 255,255,255)), var(--cg-a)))
           drop-shadow(0 0 1.3vh rgba(var(--glow-c, var(--glow-rgb, 255,255,255)), calc(var(--cg-a) * 0.7)));
   transition: --cg-a .3s ease; }
-:root[data-glow] #xmb :is(.item, .cat).sel > .coloricon, :root[data-glow] #xmb .item.sel .art-frame:is(.yt-art, .home-art) { --cg-a: 1; }
+:root[data-glow] #xmb :is(.item, .cat).sel > .coloricon, :root[data-glow] #xmb .item.sel .art-frame:is(.yt-art, .home-art):not(.cc-art), :root[data-glow] #xmb .item.sel .fc-root .coloricon { --cg-a: 1; }
 @keyframes colorGlowPulse { 0%, 100% { --cg-a: 0.3; } 50% { --cg-a: 1; } }
-:root[data-istyle="glasspulse"] #xmb :is(.coloricon, .art-frame.yt-art, .art-frame.home-art) { animation: colorGlowPulse 3.4s ease-in-out infinite; }
+:root[data-istyle="glasspulse"] #xmb :is(.coloricon, .art-frame.yt-art:not(.cc-art), .art-frame.home-art:not(.cc-art)), :root[data-istyle="glasspulse"] #infobox .coloricon { animation: colorGlowPulse 3.4s ease-in-out infinite; }
 
 /* Settings' options (the Settings column only; not Account Management's):
    the wrench icon at the console's size (System Settings capture: about 44

@@ -14,6 +14,11 @@
 //! folder has an index (index.tsv: copy, kind, picture) so the copies of
 //! pictures that are gone (or changed since) are deleted at the next start.
 //!
+//! `box` (thumb://…?box=WxH): a copy fitting in that box, never bigger than SIZE. Nothing asks
+//! for one now: the XMB rows use the plain copies again, made smaller in the page at the size
+//! they're shown at chosen (prescale.js). Copies made for a box before are deleted at start
+//! (keep_sizes with none).
+//!
 //! `still`: a still picture for a grid square: a video's frame at 0.5 s (with
 //! ffmpeg), a GIF's first frame. Otherwise GIFs (they may move), pictures
 //! that are small already and kinds that can't be read here are sent as they
@@ -35,7 +40,7 @@ pub static IN_APP_DIR: AtomicBool = AtomicBool::new(false);
 #[derive(Clone)]
 pub struct Dirs { pub temp: PathBuf, pub app: PathBuf }
 impl Dirs {
-    fn order(&self) -> (&Path, &Path) {
+    pub(crate) fn order(&self) -> (&Path, &Path) {
         if IN_APP_DIR.load(Ordering::Relaxed) { (&self.app, &self.temp) } else { (&self.temp, &self.app) }
     }
 }
@@ -85,12 +90,25 @@ pub fn mime_of(path: &Path) -> &'static str {
     }
 }
 
-/// A picture's copy name as it is now (its place, size and date, still or not).
-fn key_of(src: &Path, still: bool) -> Option<String> {
+/// The box a copy fits in: the one asked for, within SIZE × SIZE; None: SIZE × SIZE itself (the
+/// copies as they were before boxes, their names unchanged).
+pub type Box2 = Option<(u32, u32)>;
+pub fn box_of(asked: Box2) -> Box2 {
+    asked.filter(|(w, h)| *w > 0 && *h > 0).map(|(w, h)| (w.min(SIZE), h.min(SIZE))).filter(|b| *b != (SIZE, SIZE))
+}
+/// "144x144" → (144, 144)
+pub fn parse_box(s: &str) -> Box2 {
+    let (w, h) = s.split_once('x')?;
+    Some((w.trim().parse().ok()?, h.trim().parse().ok()?))
+}
+
+/// A picture's copy name as it is now (its place, size and date, still or not, its box).
+fn key_of(src: &Path, still: bool, bx: Box2) -> Option<String> {
     let md = fs::metadata(src).ok()?;
     let m = md.modified().ok().and_then(|t| t.duration_since(UNIX_EPOCH).ok()).map(|d| d.as_secs()).unwrap_or(0);
     let mut h = DefaultHasher::new();
     (src.to_string_lossy(), m, md.len(), SIZE, VERSION, still).hash(&mut h);
+    if let Some(b) = bx { b.hash(&mut h); }
     Some(format!("{:016x}", h.finish()))
 }
 
@@ -105,17 +123,29 @@ fn read_copy(dir: &Path, key: &str) -> Option<(PathBuf, Vec<u8>, &'static str)> 
 
 static INDEX: Mutex<()> = Mutex::new(());
 /// Notes in `dir`'s index which picture a copy belongs to.
-fn note(dir: &Path, key: &str, still: bool, src: &Path) {
+/// (its second column: 0 / 1, still or not, then ":WxH", its box, if it has one)
+fn note(dir: &Path, key: &str, still: bool, bx: Box2, src: &Path) {
     use std::io::Write;
     let _g = INDEX.lock().unwrap_or_else(|e| e.into_inner());
     if let Ok(mut f) = fs::OpenOptions::new().create(true).append(true).open(dir.join("index.tsv")) {
-        let _ = writeln!(f, "{key}\t{}\t{}", if still { 1 } else { 0 }, src.display());
+        let b = bx.map(|(w, h)| format!(":{w}x{h}")).unwrap_or_default();
+        let _ = writeln!(f, "{key}\t{}{b}\t{}", if still { 1 } else { 0 }, src.display());
     }
+}
+/// An index line's (still, box).
+fn kind_of(col: &str) -> (bool, Box2) {
+    let (st, b) = col.split_once(':').map(|(a, b)| (a, Some(b))).unwrap_or((col, None));
+    (st == "1", b.and_then(parse_box))
 }
 
 /// Deletes the copies of pictures that are gone or have changed since (and
-/// any file the index doesn't know), in both places. Run at start.
-pub fn sweep(dirs: &Dirs) -> usize {
+/// any file the index doesn't know), in both places. (At start: keep_sizes with none, which
+/// does this and deletes the copies made for a box too.)
+#[cfg(test)]
+pub fn sweep(dirs: &Dirs) -> usize { sweep_with(dirs, None) }
+/// The sweep, also deleting the copies made for a box other than `keep`'s (the screen's
+/// resolution changed): the copies without a box stay.
+fn sweep_with(dirs: &Dirs, keep_boxes: Option<&[(u32, u32)]>) -> usize {
     let mut gone = 0;
     for dir in [&dirs.temp, &dirs.app] {
         let _g = INDEX.lock().unwrap_or_else(|e| e.into_inner());
@@ -124,8 +154,11 @@ pub fn sweep(dirs: &Dirs) -> usize {
         for line in text.lines() {
             let mut it = line.splitn(3, '\t');
             let (Some(k), Some(st), Some(p)) = (it.next(), it.next(), it.next()) else { continue };
+            let (still, bx) = kind_of(st);
+            // (a box not used any more: its copy goes)
+            if let (Some(b), Some(kb)) = (bx, keep_boxes) { if !kb.contains(&b) { continue; } }
             // still the same picture: the copy stays
-            if key_of(Path::new(p), st == "1").as_deref() == Some(k) { keep.insert(k.to_string(), line.to_string()); }
+            if key_of(Path::new(p), still, bx).as_deref() == Some(k) { keep.insert(k.to_string(), line.to_string()); }
         }
         let Ok(rd) = fs::read_dir(dir) else { continue };
         for e in rd.flatten() {
@@ -141,10 +174,25 @@ pub fn sweep(dirs: &Dirs) -> usize {
     gone
 }
 
-/// Deletes a picture's copies now (before it's deleted or written over).
+/// The sizes (boxes) the page uses now: the copies made for other ones deleted, in both places,
+/// with the sweep's own checks. Returns how many files went.
+pub fn keep_sizes(dirs: &Dirs, boxes: &[(u32, u32)]) -> usize {
+    let kb: Vec<(u32, u32)> = boxes.iter().filter_map(|b| box_of(Some(*b))).collect();
+    sweep_with(dirs, Some(&kb))
+}
+
+/// Deletes a picture's copies now (before it's deleted or written over): every size of them.
 pub fn forget(dirs: &Dirs, src: &Path) {
-    for still in [false, true] {
-        let Some(k) = key_of(src, still) else { continue };
+    let mut keys: Vec<String> = [false, true].iter().filter_map(|s| key_of(src, *s, None)).collect();
+    let me = src.display().to_string();
+    for dir in [&dirs.temp, &dirs.app] {
+        let text = { let _g = INDEX.lock().unwrap_or_else(|e| e.into_inner()); fs::read_to_string(dir.join("index.tsv")).unwrap_or_default() };
+        for line in text.lines() {
+            let mut it = line.splitn(3, '\t');
+            if let (Some(k), Some(_), Some(p)) = (it.next(), it.next(), it.next()) { if p == me { keys.push(k.to_string()); } }
+        }
+    }
+    for k in keys {
         for dir in [&dirs.temp, &dirs.app] {
             for ext in ["jpg", "png"] { let _ = fs::remove_file(dir.join(format!("{k}.{ext}"))); }
         }
@@ -153,8 +201,10 @@ pub fn forget(dirs: &Dirs, src: &Path) {
 
 /// A picture's small copy (made now if needed) or, when one isn't worth it or
 /// can't be made, the picture itself: (bytes, media type). `still`: see the
-/// top of this file; a video needs `ffmpeg` for its frame.
-pub fn thumb(src: &Path, dirs: &Dirs, still: bool, ffmpeg: Option<&Path>) -> Option<(Vec<u8>, &'static str)> {
+/// top of this file; a video needs `ffmpeg` for its frame. `bx`: the box it's shown in (see the top).
+pub fn thumb(src: &Path, dirs: &Dirs, still: bool, ffmpeg: Option<&Path>, bx: Box2) -> Option<(Vec<u8>, &'static str)> {
+    let bx = box_of(bx);
+    let (bw, bh) = bx.unwrap_or((SIZE, SIZE));
     let original = || fs::read(src).ok().map(|b| (b, mime_of(src)));
     let ext = src.extension().map(|e| e.to_string_lossy().to_lowercase()).unwrap_or_default();
     let video = crate::media::kind_exts("video").contains(&ext.as_str());
@@ -163,36 +213,41 @@ pub fn thumb(src: &Path, dirs: &Dirs, still: bool, ffmpeg: Option<&Path>) -> Opt
     if video && !still { return None; }
     if matches!(ext.as_str(), "svg" | "ico" | "avif" | "heic" | "heif") || (ext == "gif" && !still) { return original(); }
     let still = still && (video || ext == "gif");
-    let key = key_of(src, still)?;
+    let key = key_of(src, still, bx)?;
     let (main, other) = dirs.order();
     if let Some((_, b, m)) = read_copy(main, &key) { return Some((b, m)); }
     // made while the other place was in use: moved here
     if let Some((f, b, m)) = read_copy(other, &key) {
         let _ = fs::create_dir_all(main);
         let to = main.join(f.file_name()?);
-        if fs::rename(&f, &to).is_ok() { note(main, &key, still, src); }
+        if fs::rename(&f, &to).is_ok() { note(main, &key, still, bx, src); }
         return Some((b, m));
     }
     // small already: as it is (a copy would only cost)
     if !video && !still {
         if let Ok(d) = imagesize::size(src) {
-            if d.width as u32 <= SIZE && d.height as u32 <= SIZE { return original(); }
+            if d.width as u32 <= bw && d.height as u32 <= bh { return original(); }
         }
     }
     let _slot = Slot::take();
     // (made by another request for the same picture while this one waited)
     if let Some((_, b, m)) = read_copy(main, &key) { return Some((b, m)); }
+    if video && ffmpeg.is_none() { crate::log::line("INFO", "media", &format!("video picture for {}: not made, FFmpeg isn't there", src.display())); }
     let made = if video { video_frame(src, ffmpeg?) }
-        else if ext == "gif" { small_other(src) }   // (its first frame)
-        else if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp") { small_jpeg(src) } else { small_other(src) };
-    let Some(img) = made else { return if video { None } else { original() } };
+        else if ext == "gif" { small_other(src, bw, bh) }   // (its first frame)
+        else if matches!(ext.as_str(), "jpg" | "jpeg" | "jpe" | "jfif" | "pjpeg" | "pjp") { small_jpeg(src, bw, bh) } else { small_other(src, bw, bh) };
+    let made = made.map(|i| fit(i, bw, bh));
+    let Some(img) = made else {
+        crate::log::line("WARN", "media", &format!("{} for {}: couldn't be made ({}){}", if video { "video picture" } else { "small copy" }, src.display(),
+            if video { "FFmpeg couldn't take a frame from it" } else { "the picture couldn't be read" }, if video { "" } else { ": shown as it is" }));
+        return if video { None } else { original() } };
     let (bytes, mime) = encode(&img)?;
     let _ = fs::create_dir_all(main);
     // written whole, then put in place (a half-written copy is never read)
     let out = main.join(format!("{key}.{}", if mime == "image/png" { "png" } else { "jpg" }));
     let tmp = out.with_extension(format!("tmp{}", std::process::id()));
     if fs::write(&tmp, &bytes).is_ok() {
-        if fs::rename(&tmp, &out).is_ok() { note(main, &key, still, src); } else { let _ = fs::remove_file(&tmp); }
+        if fs::rename(&tmp, &out).is_ok() { note(main, &key, still, bx, src); } else { let _ = fs::remove_file(&tmp); }
     }
     Some((bytes, mime))
 }
@@ -210,7 +265,7 @@ fn video_frame(src: &Path, ffmpeg: &Path) -> Option<image::DynamicImage> {
         { use std::os::windows::process::CommandExt; cmd.creation_flags(0x0800_0000); }
         let out = cmd.stdin(std::process::Stdio::null()).stderr(std::process::Stdio::null()).output().ok()?;
         if out.status.success() && !out.stdout.is_empty() {
-            if let Ok(img) = image::load_from_memory(&out.stdout) { return Some(fit(img)); }
+            if let Ok(img) = image::load_from_memory(&out.stdout) { return Some(fit(img, SIZE, SIZE)); }
         }
     }
     None
@@ -228,20 +283,21 @@ fn encode(img: &image::DynamicImage) -> Option<(Vec<u8>, &'static str)> {
     }
 }
 
-/// Fits a picture within SIZE × SIZE (keeping its shape).
-fn fit(img: image::DynamicImage) -> image::DynamicImage {
-    if img.width() <= SIZE && img.height() <= SIZE { img } else { img.thumbnail(SIZE, SIZE) }
+/// Fits a picture within w × h (keeping its shape).
+fn fit(img: image::DynamicImage, w: u32, h: u32) -> image::DynamicImage {
+    if img.width() <= w && img.height() <= h { img } else { img.thumbnail(w, h) }
 }
 
-fn small_jpeg(src: &Path) -> Option<image::DynamicImage> {
+/// (decoded at least `bw` × `bh`'s longer side on its longer side, turned, then fitted: thumb)
+fn small_jpeg(src: &Path, bw: u32, bh: u32) -> Option<image::DynamicImage> {
     use jpeg_decoder::{Decoder, PixelFormat};
     let f = fs::File::open(src).ok()?;
     let mut d = Decoder::new(std::io::BufReader::new(f));
     d.read_info().ok()?;
     let info = d.info()?;
     let (w, h) = (info.width as u32, info.height as u32);
-    // the smallest of 1/1, 1/2, 1/4, 1/8 still at least SIZE on its longer side
-    let k = (w.max(h) as f32 / SIZE as f32).max(1.0);
+    // the smallest of 1/1, 1/2, 1/4, 1/8 still at least the box's longer side on its longer side
+    let k = (w.max(h) as f32 / bw.max(bh) as f32).max(1.0);
     let (rw, rh) = (((w as f32 / k).ceil() as u16).max(1), ((h as f32 / k).ceil() as u16).max(1));
     d.scale(rw, rh).ok()?;
     let px = d.decode().ok()?;
@@ -264,18 +320,18 @@ fn small_jpeg(src: &Path) -> Option<image::DynamicImage> {
             image::DynamicImage::ImageRgb8(image::RgbImage::from_raw(sw, sh, v)?)
         }
     };
-    let mut img = fit(img);
+    let mut img = fit(img, bw.max(bh), bw.max(bh));
     if let Some(o) = orientation.and_then(image::metadata::Orientation::from_exif) { img.apply_orientation(o); }
     Some(img)
 }
 
-fn small_other(src: &Path) -> Option<image::DynamicImage> {
+fn small_other(src: &Path, bw: u32, bh: u32) -> Option<image::DynamicImage> {
     use image::ImageDecoder;
     let reader = image::ImageReader::open(src).ok()?.with_guessed_format().ok()?;
     let mut dec = reader.into_decoder().ok()?;
     let orientation = dec.orientation().ok();
     let img = image::DynamicImage::from_decoder(dec).ok()?;
-    let mut img = fit(img);
+    let mut img = fit(img, bw.max(bh), bw.max(bh));
     if let Some(o) = orientation { img.apply_orientation(o); }
     Some(img)
 }
@@ -338,59 +394,59 @@ mod tests {
         let dirs = Dirs { temp: t.join("temp_thumbs"), app: t.join("app_thumbs") };
         let files = |d: &Path| fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name() != "index.tsv").count()).unwrap_or(0);
         let big = t.join("big.jpg"); photo(&big, 4000, 3000, None);
-        let (b, mime) = thumb(&big, &dirs, false, None).unwrap();
+        let (b, mime) = thumb(&big, &dirs, false, None, None).unwrap();
         assert_eq!(mime, "image/jpeg");
         let im = image::load_from_memory(&b).unwrap();
         assert_eq!((im.width(), im.height()), (480, 360));
         assert!(b.len() < 100_000, "small: {} bytes", b.len());
         // kept in the temporary folder (the default), and read from there the second time
         assert_eq!((files(&dirs.temp), files(&dirs.app)), (1, 0));
-        assert_eq!(thumb(&big, &dirs, false, None).unwrap().0, b);
+        assert_eq!(thumb(&big, &dirs, false, None, None).unwrap().0, b);
         // "Save Cache in System Directory": moved there when next asked for
         IN_APP_DIR.store(true, Ordering::Relaxed);
-        assert_eq!(thumb(&big, &dirs, false, None).unwrap().0, b);
+        assert_eq!(thumb(&big, &dirs, false, None, None).unwrap().0, b);
         assert_eq!((files(&dirs.temp), files(&dirs.app)), (0, 1));
         IN_APP_DIR.store(false, Ordering::Relaxed);
         // the picture changes: a new copy; the old one goes at the next sweep
         photo(&big, 3000, 4000, None);
-        let im2 = image::load_from_memory(&thumb(&big, &dirs, false, None).unwrap().0).unwrap();
+        let im2 = image::load_from_memory(&thumb(&big, &dirs, false, None, None).unwrap().0).unwrap();
         assert_eq!((im2.width(), im2.height()), (360, 480));
         // turned by its EXIF orientation (6 = turn right): 4000 × 3000 shows 3000 × 4000,
         // the red corner ending up top right
         let turned = t.join("turned.jpg"); photo(&turned, 4000, 3000, Some(6));
-        let im3 = image::load_from_memory(&thumb(&turned, &dirs, false, None).unwrap().0).unwrap().to_rgb8();
+        let im3 = image::load_from_memory(&thumb(&turned, &dirs, false, None, None).unwrap().0).unwrap().to_rgb8();
         assert_eq!((im3.width(), im3.height()), (360, 480));
         let tr = im3.get_pixel(350, 10); let tl = im3.get_pixel(10, 10);
         assert!(tr[0] > 200 && tr[2] < 80, "top right red: {tr:?}");
         assert!(tl[2] > 200 && tl[0] < 80, "top left blue: {tl:?}");
         // a small picture: sent as it is
         let small = t.join("small.jpg"); photo(&small, 300, 200, None);
-        assert_eq!(thumb(&small, &dirs, false, None).unwrap().0, fs::read(&small).unwrap());
+        assert_eq!(thumb(&small, &dirs, false, None, None).unwrap().0, fs::read(&small).unwrap());
         // a GIF: as it is (it may move); as a still, its first frame, small
         let gif = t.join("a.gif");
         image::RgbaImage::from_fn(800, 600, |_, _| image::Rgba([0, 200, 0, 255])).save(&gif).unwrap();
-        assert_eq!(thumb(&gif, &dirs, false, None).unwrap().1, "image/gif");
-        let (gb, _) = thumb(&gif, &dirs, true, None).unwrap();
+        assert_eq!(thumb(&gif, &dirs, false, None, None).unwrap().1, "image/gif");
+        let (gb, _) = thumb(&gif, &dirs, true, None, None).unwrap();
         let gi = image::load_from_memory(&gb).unwrap();
         assert_eq!((gi.width(), gi.height()), (480, 360));
         // a PNG with see-through parts stays a PNG
         let png = t.join("cover.png");
         image::RgbaImage::from_fn(1200, 1200, |x, _| image::Rgba([255, 255, 255, if x < 600 { 0 } else { 255 }])).save(&png).unwrap();
-        let (pb, pm) = thumb(&png, &dirs, false, None).unwrap();
+        let (pb, pm) = thumb(&png, &dirs, false, None, None).unwrap();
         assert_eq!(pm, "image/png");
         let pim = image::load_from_memory(&pb).unwrap();
         assert_eq!((pim.width(), pim.height()), (480, 480));
         // something that isn't a picture: sent as it is (the page decides)
         let bad = t.join("broken.jpg"); fs::write(&bad, vec![0xFFu8; 5000]).unwrap();
-        assert_eq!(thumb(&bad, &dirs, false, None).unwrap().0.len(), 5000);
+        assert_eq!(thumb(&bad, &dirs, false, None, None).unwrap().0.len(), 5000);
         // a video: nothing unless as a still, and then its frame (with ffmpeg)
         let vid = t.join("clip.mp4");
-        assert!(thumb(&vid, &dirs, false, None).is_none());
+        assert!(thumb(&vid, &dirs, false, None, None).is_none());
         let ff = Path::new("/usr/bin/ffmpeg");
         if ff.is_file() {
             let ok = std::process::Command::new(ff).args(["-loglevel", "error", "-f", "lavfi", "-i", "color=c=red:s=1280x720:d=2", "-pix_fmt", "yuv420p"]).arg(&vid).status().unwrap().success();
             assert!(ok);
-            let (vb, vm) = thumb(&vid, &dirs, true, Some(ff)).unwrap();
+            let (vb, vm) = thumb(&vid, &dirs, true, Some(ff), None).unwrap();
             assert_eq!(vm, "image/jpeg");
             let vi = image::load_from_memory(&vb).unwrap().to_rgb8();
             assert_eq!((vi.width(), vi.height()), (480, 270));
@@ -409,6 +465,54 @@ mod tests {
         assert_eq!(files(&dirs.temp) + files(&dirs.app), n - 1);
         assert_eq!(sweep(&dirs), 0);
         assert_eq!(percent_decode("C%3A%5CUsers%5Cme%5Cfoto%20%C3%B1.jpg"), "C:\\Users\\me\\foto ñ.jpg");
+        let _ = fs::remove_dir_all(&t);
+    }
+
+    #[test]
+    fn copies_at_the_rows_size_and_other_sizes_deleted() {
+        let t = std::env::temp_dir().join(format!("xmb_thb_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&t); fs::create_dir_all(&t).unwrap();
+        let dirs = Dirs { temp: t.join("temp_thumbs"), app: t.join("app_thumbs") };
+        let files = |d: &Path| fs::read_dir(d).map(|r| r.flatten().filter(|e| e.file_name() != "index.tsv").count()).unwrap_or(0);
+        let dims = |b: &[u8]| { let i = image::load_from_memory(b).unwrap(); (i.width(), i.height()) };
+        let big = t.join("big.jpg"); photo(&big, 4000, 3000, None);
+        // a row's box (1080p: a photo chosen, 144 x 144): the copy fits in it
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, Some((144, 144))).unwrap().0), (144, 108));
+        // a grid's (255 x 190)
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, Some((255, 190))).unwrap().0), (254, 190));
+        // never bigger than before (480): a bigger box is the plain copy, the same file
+        let plain = thumb(&big, &dirs, false, None, None).unwrap().0;
+        assert_eq!(dims(&plain), (480, 360));
+        assert_eq!(thumb(&big, &dirs, false, None, Some((1000, 1000))).unwrap().0, plain);
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, Some((300, 900))).unwrap().0), (300, 225));
+        assert_eq!(files(&dirs.temp), 4);
+        // turned by its EXIF orientation: fitted after it's turned
+        let turned = t.join("turned.jpg"); photo(&turned, 4000, 3000, Some(6));
+        assert_eq!(dims(&thumb(&turned, &dirs, false, None, Some((255, 190))).unwrap().0), (142, 190));
+        // a picture already within the box: as it is; one between the box and 480: made smaller
+        let mid = t.join("mid.jpg"); photo(&mid, 300, 200, None);
+        assert_eq!(dims(&thumb(&mid, &dirs, false, None, Some((144, 144))).unwrap().0), (144, 96));
+        assert_eq!(thumb(&mid, &dirs, false, None, Some((400, 400))).unwrap().0, fs::read(&mid).unwrap());
+        // kept: read again, the same; the sweep keeps them
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, Some((144, 144))).unwrap().0), (144, 108));
+        assert_eq!(sweep(&dirs), 0);
+        let n = files(&dirs.temp);
+        // the resolution changed (1440p: 192 x 192, 340 x 253): the other sizes' copies go, the plain ones stay
+        assert_eq!(keep_sizes(&dirs, &[(192, 192), (340, 253)]), 5);
+        assert_eq!(files(&dirs.temp), n - 5);
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, None).unwrap().0), (480, 360));
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, Some((192, 192))).unwrap().0), (192, 144));
+        assert_eq!(keep_sizes(&dirs, &[(192, 192), (340, 253)]), 0);
+        // forget: every size of a picture's copies
+        forget(&dirs, &big);
+        assert_eq!(files(&dirs.temp), n - 6, "its plain and 192 copies");
+        assert_eq!(sweep(&dirs), 0);
+        // at start, none in use: every box's copies go, the plain ones stay
+        thumb(&mid, &dirs, false, None, Some((144, 144))).unwrap();
+        let n = files(&dirs.temp);
+        assert_eq!(keep_sizes(&dirs, &[]), 1, "mid.jpg's 144 copy");
+        assert_eq!(files(&dirs.temp), n - 1);
+        assert_eq!(dims(&thumb(&big, &dirs, false, None, None).unwrap().0), (480, 360));
         let _ = fs::remove_dir_all(&t);
     }
 }

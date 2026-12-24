@@ -97,6 +97,9 @@ const SAME_AS = {
   // the media sections' default pictures (wider versions)
   "default_photo.png": "icon_photo_default.png",
   "default_music.png": "icon_music_default.png",
+  // the PS3 game folder (games without an icon of their own): an Icon Set's is named as its other
+  // empty folders are (icon_music_album_default...)
+  "item_tex_ps3game_folder.png": "icon_game_album_default.png",
 };
 
 /** A saved icon name as it's called now. */
@@ -124,7 +127,18 @@ export const P3T_KEEP = new Set(["icon_music_album_default.png", "icon_photo_alb
 // Text and Color > Theme Folders: the themes' folder pictures in place of the
 // default ones (Off to begin with)
 let THEME_FOLDERS = false;
+// The theme pictures that are animated GIFs (their blob: copies, xmb-themes.js _themeIconUrls):
+// drawn as they are, so they keep moving -- not shaded by the Icon Style nor made solid, which
+// would keep only their first frame. (Icon Color still fills their shape: as a mask, it moves too.)
+const GIF_URLS = new Set();
+export function markGifUrl(u) { if (u) GIF_URLS.add(u); }
+export function isGifUrl(u) { return !!u && (GIF_URLS.has(u) || /\.gif(\?|#|$)/i.test(u)); }
 export function setThemeFolders(on) { THEME_FOLDERS = !!on; }
+// Icons > Theme Icons for Info Box: the themes' PlayStation®Plus, friends and message pictures in the
+// info box and on the PSN / friend cards (On to begin with; off: the system's own there)
+let THEME_INFO = true;
+export function setThemeInfoIcons(on) { THEME_INFO = on !== false; }
+export const themeInfoIcons = () => THEME_INFO;
 /** The active themes' picture for an icon, if one replaces it: { url, key, opts }.
  * `folder`: a media / game folder's own picture: the default one, unless
  * Theme Folders is on (then any theme's, Icon Set > Custom Theme > PS3 theme).
@@ -138,7 +152,9 @@ export function themeIcon(name, folder = false) {
     // a PS3 theme no longer replaces the media folders' pictures or the
     // pictures media without a thumbnail get (the system's stay)
     const file = t.icons[lower] ? lower : alias && t.icons[alias] ? alias : null;
-    const fromP3t = t === p3t || (t === customTheme && !!file && !!t.fromP3t && t.fromP3t.has(file));
+    // (a Custom Theme's pictures that came from a PS3 theme, and an Icon Set's made from one -- its
+    // album pictures, for Theme Folders only: its folderOnly --: as the PS3 theme's)
+    const fromP3t = t === p3t || (!!file && !!t.fromP3t && t.fromP3t.has(file));
     if (!folder && fromP3t && (P3T_KEEP.has(lower) || P3T_KEEP.has(file))) continue;
     // (the themes' pictures are loaded up front: their blob: copies are used)
     const p = file && t.icons[file];
@@ -172,8 +188,8 @@ export const THEME_OPTS = [
   ["sparkles", "Sparkles", "On: your sparkles are drawn over the theme. Off: no sparkles while this theme is on."],
   ["background", "Background", "On: your background picture or video (and Background Shuffle) is shown over the theme's background. Off: it's hidden while this theme is on (unless Theme Background is off)."],
   ["overlay", "Overlay", "On: your overlay (and Overlay Shuffle) is shown. Off: it's hidden while this theme is on."],
-  // (Icon Sets only: their icons see-through like the system's; Off to begin with)
-  ["iconAlpha", "Transparency", ""],
+  // (an Icon Set's own Transparency before 2.1.0's changes 65: every icon's now, Theme Settings >
+  // Icons > Icon Transparency; its saved value no longer read)
 ];
 
 /** A theme option's value: as set in the theme's menu, or its starting value

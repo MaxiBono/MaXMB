@@ -19,6 +19,7 @@ const TI = { sys: "icon_trophy.png" };
 // the friends this many places above and below the cursor have their levels counted
 const SF_NEAR = 6;
 // Account Games: the stores, in this order
+// (Ubisoft Connect, the EA app: the games their own records here have, no account needed)
 const ACCT_STORES = [["steam", "Steam"], ["ra", "RetroAchievements"], ["epic", "Epic Games"], ["gog", "GOG"]];
 // Steam's status → the PSN card's: 0 Offline → Signed Out; 1 Online, 5
 // Looking to Trade, 6 Looking to Play → Online; 2 Busy, 3 Away, 4 Snooze → Away
@@ -47,11 +48,14 @@ const friendColor = (id, bg, priv) => (priv && STEAM_PRIVATE_BG) || (/^#[0-9a-f]
 
 export const SteamFriendMethods = {
   async _acctLoad() {
-    if (!this.user) { this._acct = null; return null; }
+    if (!this.user) { this._acct = null; this._tbPollStop?.(); return null; }
     // (another user: what was remembered of the last one's Steam friends let go)
     if (this._sfUser !== this.user.id) { this._sfUser = this.user.id; this._sfKept = null; this._sfLevels = null; this._sfLevelAt = null; this._sfNoPic = null; this._sfSig = null; this._sfAvHash = null; }
     try { this._acct = await call("accounts_view", { user: this.user.id }); } catch (e) { this._acct = null; }
     if (this._steamOn()) this._sfPollStart(); else this._sfPollStop();
+    // (the trophies kept up to date in the background from the sign-in on: this user's accounts' and
+    // this computer's games)
+    this._tbPollStart?.();
     this._steamAvatarSync();
     return this._acct;
   },
@@ -255,8 +259,14 @@ export const SteamFriendMethods = {
     const signed = !!(this._acct || {})[store];
     const go = async () => {
       this.audio.play("enter", 0.5);
-      const r = await this._runLocked(`acct_${store}`, "Please wait...", () => call("account_login", { user: this.user.id, store }).then(() => true, (e) => String(e)),
-        async () => { await this._acctLoad(); this._acctRedraw(); await this._trophyReset(); });
+      // (the sign-in window in the Internet Browser's page panel, its grey bars around it: xmb-browser.js)
+      const rect = this._browserScreenRect ? this._browserScreenRect() : null;
+      this._signinChrome?.(true);
+      let r;
+      try {
+        r = await this._runLocked(`acct_${store}`, "Please wait...", () => call("account_login", { user: this.user.id, store, x: rect?.x, y: rect?.y, w: rect?.w, h: rect?.h }).then(() => true, (e) => String(e)),
+          async () => { this._signinChrome?.(false); await this._acctLoad(); this._acctRedraw(); await this._trophyReset(); });
+      } finally { this._signinChrome?.(false); }
       if (r === true) notify(`Signed in to ${it.title.replace(/ Account$/, "")}`); else { this.audio.play("error", 0.4); notify(r || "The sign-in didn't finish", undefined, "error"); }
     };
     if (!signed) return go();
@@ -294,8 +304,15 @@ export const SteamFriendMethods = {
       try { this._sfKept = new Map(Object.entries(await call("steam_friend_levels_kept", { user: this.user.id }) || {})); } catch (e) { this._sfKept = new Map(); }
     }
     const me = data.me || {};
+    // the user's own Steam picture first, before the cards: a changed one (kept by steam_friends
+    // before it answers) put in place now
+    if ((me.avatarHash || "") !== (this._sfAvHash || "")) {
+      const pic = await call("steam_own_avatar", { user: this.user.id, refresh: false }).catch(() => "");
+      if (pic && pic !== steamAvatar()) { setSteamAvatar(pic); this.cbs.onProfileChange && this.cbs.onProfileChange(this.user); }
+    }
     // (the picture: the account's avatar, Steam's own by default)
     // (the comment: the one written here, Steam's own summary without one)
+    this._sfOwnCustom = !!acct.comment;
     const player = { ...acct, onlineId: me.name || acct.onlineId, avatar: acct.avatar || me.avatar, comment: acct.comment || me.summary || "" };
     const friends = (data.friends || []).map((f) => {
       // (no internet: the friends exactly as they were last known -- status, game and all --
@@ -309,7 +326,8 @@ export const SteamFriendMethods = {
       // (a picture Steam has but not kept here yet: the loading icon in its place until it comes)
       const wait = !f.avatar && !!f.avatarHash && !(this._sfNoPic && this._sfNoPic.has(f.id));
       return { sid: f.id, name: f.name, message: f.summary || "", color: friendColor(f.id, f.bg, f.private), avatar: f.avatar || (wait ? "wait:" : PSN_DEFAULT_AVATAR), game: f.game || "",
-        trophyLevel: lv === undefined ? null : lv === null ? "-" : lv, priv: !!f.private, indicator: ind, showGame: !!f.game, lastSignIn: ls ? ls.label : null, lastSignInMins: ls ? ls.mins : null,
+        // (not counted yet: the no-level mark until it is)
+        trophyLevel: lv == null ? "-" : lv, priv: !!f.private, indicator: ind, showGame: !!f.game, lastSignIn: ls ? ls.label : null, lastSignInMins: ls ? ls.mins : null,
         hasPlus: false, hasMbox: false, mboxNum: 0 };
     });
     friends.sort((a, b) => {
@@ -321,6 +339,20 @@ export const SteamFriendMethods = {
     // (only the friends near the cursor are counted: _sfLevelsNear, as it moves)
     // (once the column has these cards)
     setTimeout(() => this._sfLevelsNear(), 800);
+    // (the user's own description, checked after the cards are shown: steamfriends.rs)
+    if (!this._sfOwnListen) {
+      this._sfOwnListen = true;
+      listen("steam-own-detail", (p) => {
+        this._steamAvatarSync();
+        const fcol = (this.columns || []).find((c) => c.id === "friends"); if (!fcol) return;
+        const card = (fcol.items || []).find((it) => it.kind === "playercard" && it.steam);
+        // (a comment written here stays: Steam's own description only without one)
+        if (card && !this._sfOwnCustom && (card.acct.comment || "") !== (p.summary || "")) {
+          card.acct = { ...card.acct, comment: p.summary || "" };
+          if (this.columns[this.selCat]?.id === "friends" && this.levels.length === 1) this._renderItems(this.root.clientWidth, this.root.clientHeight);
+        }
+      });
+    }
     this._sfSig = this._sfSignature(data);
     this._sfAvHash = me.avatarHash || "";
     return { player, friends };

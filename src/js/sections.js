@@ -18,6 +18,7 @@
 // These methods are added to the Xmb class (see the end of xmb.js).
 
 import { call, assetUrl, noExt, cmpNatural } from "./api.js";
+import { iconSolid } from "./xmb-shared.js";
 const folderName = (p) => String(p || "").split(/[\\/]/).filter(Boolean).pop() || String(p || "");
 // "Tools" → "Tools'", "Hades" → "Hades'", "Portal" → "Portal's"
 const poss = (name) => { const n = String(name || "").trim(); return /s$/i.test(n) ? `${n}'` : `${n}'s`; };
@@ -124,16 +125,17 @@ export const SectionMethods = {
   },
   // A section's (or subsection's) picture as an icon, with the section's Icon
   // Effects (Icon Effects in its edit menu, all On unless turned off): Icon
-  // Style (the shading / gloss), Icon Color (only for pictures with a
-  // see-through background: any other one would become a solid square) and
-  // Transparency (the see-through look of the app's icons).
+  // Style (the shading / gloss) and Icon Color (only for pictures with a
+  // see-through background: any other one would become a solid square); their
+  // see-through look as every icon's: Theme Settings > Icons > Icon Transparency
+  // (a section's own Transparency before 2.1.0's changes 65, no longer read).
   _secFx(sec) { return Object.assign({ style: true, color: true, alpha: true }, (sec && sec.fx) || {}); },
   _secIcon(sec, path) {
     const fx = this._secFx(sec);
     const see = this._secAlpha(path);
     // (Theme Settings > Icon Color Off: every icon keeps its own colours, these too)
     const colorOn = this.user?.theme?.iconColorAll !== false;
-    const f = (fx.style ? "s" : "") + (fx.color && see && colorOn ? "c" : "") + (fx.alpha ? "a" : "");
+    const f = (fx.style ? "s" : "") + (fx.color && see && colorOn ? "c" : "") + (iconSolid() ? "" : "a");
     return `cust:${f}:${assetUrl(path)}`;
   },
   // whether a picture has see-through parts (asked once, then remembered)
@@ -253,7 +255,9 @@ export const SectionMethods = {
     if (m.gif) o.icon = { ...o.icon, preview: assetUrl(m.gif) };
     // (an item folder's preview / background / music play while it's selected, like a game's)
     if (e.kind !== "game" && (m.gif || m.background || m.music)) o.extra = { background: m.background || null, music: m.music || null };
-    if (e.kind === "game" && !o.icon.art && loose) o.icon = { ...o.icon, art: "./assets/icons/system/default_game.png", noIcon: true };
+    // (a program with no icon: the default game icon, inside a folder too -- the folder's own picture
+    // is never it, see folder() below)
+    if (e.kind === "game" && !o.icon.art) o.icon = { ...o.icon, art: "./assets/icons/system/default_game.png", noIcon: true };
     // programs and scripts in a section that isn't a Game section start like
     // apps: the sound stays on and the screen doesn't go black
     if (e.kind === "game" && this._secTypeNow && this._secTypeNow !== "game") o.appMode = true;
@@ -379,7 +383,7 @@ export const SectionMethods = {
       this.overlay = this.avatarPicker;
       this.avatarPicker.openImages(photos.map((p) => p.path), current || null,
         (path) => { this.avatarPicker.close(); this.overlay = null; res(path); },
-        () => { this.avatarPicker.close(); this.overlay = null; res(null); }, title);
+        () => { this.avatarPicker.close(); this.overlay = null; res(null); }, title, {}, this._secFlatOf("photo"));
     });
   },
   _askConfirm(text) {
@@ -632,7 +636,6 @@ export const SectionMethods = {
         sub: "On: All icons in the section have the color selected on Theme Settings > Icon Color Pick applied." },
       { kind: "setting", ctl: `secfx:style:${id}`, title: "Icon Style", icon: SI,
         sub: "On: All icons in the section have the style selected on Theme Settings > Icon Style applied." },
-      { kind: "setting", ctl: `secfx:alpha:${id}`, title: "Transparency", icon: SI },
     ];
   },
   _secfxValue(ctl) {

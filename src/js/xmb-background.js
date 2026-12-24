@@ -46,15 +46,20 @@ export const BackgroundMethods = {
       { kind: "action", act: "wave_reset", title: "Reset Wave and Sparkles Settings to Default", icon: SI },
     ];
   },
-  // The saved-preset list (computed fresh whenever the submenu opens). Each
-  // preset loads on Enter; Delete lives on its options (triangle) menu.
+  // The saved-preset list (computed fresh whenever the submenu opens).
   _wavePresetItems() {
     const presets = (this.user?.theme?.wavePresets) || [];
     if (!presets.length) return [{ kind: "empty", title: "No presets saved",
       sub: "Adjust the wave and the sparkles, then choose “Save Current Settings as a Preset…”.", icon: { sys: "icon_setting_item.png" } }];
-    return presets.map((p, i) => ({ kind: "action", act: "wave_load", title: p.name,
-      icon: { sys: "icon_setting_item.png" }, preset: p, opts: [{ act: `wave_delete::${i}`, label: "Delete Preset" }] }));
+    // (each one: Use, Change Name, Delete: xmb-themes.js _presetOp)
+    const SI = { sys: "icon_setting_item.png" };
+    return presets.map((p, i) => ({ kind: "drill", title: p.name, icon: SI, childrenFn: () => [
+      { kind: "action", act: `wpreset::use::${i}`, title: "Use", icon: SI },
+      { kind: "action", act: `wpreset::rename::${i}`, title: "Change Name", icon: SI },
+      { kind: "action", act: `wpreset::delete::${i}`, title: "Delete", icon: SI },
+    ] }));
   },
+  _wavePresetOp(op, i) { return this._presetOp(op, i, this.user?.theme?.wavePresets, (p) => this._loadWavePreset(p), () => this._wavePresetItems()); },
   _saveWavePreset() {
     this.overlay = this.textForm;
     this.textForm.open({ title: "Save Wave Preset", fields: [{ key: "name", label: "Preset Name", required: true }], submit: "Save" },
@@ -84,16 +89,7 @@ export const BackgroundMethods = {
     this.audio.play("enter", 0.6); this._persistUser();
     this._layoutItems(this.root.clientWidth, this.root.clientHeight);
   },
-  _deleteWavePreset(idx) {
-    const u = this.user;
-    if (!u.theme || !Array.isArray(u.theme.wavePresets)) return;
-    u.theme.wavePresets.splice(idx, 1); this._persistUser(); this.audio.play("back", 0.5);
-    // refresh the open Saved Presets submenu in place
-    const lvl = this._level();
-    lvl.items = this._wavePresetItems();
-    lvl.sel = Math.min(lvl.sel, Math.max(0, lvl.items.length - 1));
-    this._render(); this._onSelect();
-  },
+
   _waveParamMeta(ctl) {
     const [, group, key] = ctl.split(":");
     let m = WAVE_PARAM_META.find((e) => e[0] === group && e[1] === key);

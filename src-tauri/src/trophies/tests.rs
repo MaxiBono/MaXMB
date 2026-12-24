@@ -410,8 +410,12 @@ fn more_emulators_and_record() {
     let mut l = vec![tr("A", None), tr("B", None), tr("C", None)];
     record_apply(&mut r, &acc, "steam", &HashSet::new(), &mut l);
     assert_eq!((l[0].earned, l[1].earned, l[2].earned), (Some(10), Some(20), None));
-    // another Steam ID (or none): the account's trophy forgotten, this computer's kept
-    let other = Accounts::default();
+    // the Steam ID erased: the account's trophy kept as last seen, until another is given
+    let mut l = vec![tr("A", None), tr("B", None)];
+    record_apply(&mut r, &Accounts::default(), "steam", &HashSet::new(), &mut l);
+    assert_eq!((l[0].earned, l[1].earned), (Some(10), Some(20))); assert_eq!(r.won.len(), 2);
+    // another Steam ID: the account's trophy forgotten, this computer's kept
+    let other = Accounts { steam_id: "7657".into(), ..Default::default() };
     let mut l = vec![tr("A", None), tr("B", None)];
     record_apply(&mut r, &other, "steam", &HashSet::new(), &mut l);
     assert_eq!((l[0].earned, l[1].earned), (Some(10), None)); assert_eq!(r.won.len(), 1);
@@ -443,4 +447,270 @@ fn grades_platinum_times() {
     assert_eq!(xml_unescape("a&amp;b&#65;&lt;"), "a&bA<");
     assert!(icon_host_ok("https://cdn.akamai.steamstatic.com/a.jpg") && icon_host_ok("https://media.retroachievements.org/Badge/1.png"));
     assert!(!icon_host_ok("https://evil.example/x.png") && !icon_host_ok("https://steamstatic.com.evil.io/x") && !icon_host_ok("http://cdn.akamai.steamstatic.com/a"));
+}
+
+// Every source the trophies come from: one trophy won, then the rest one after another (several
+// between two readings), the Platinum last -- the system's added one for the stores, the game's own
+// for PS3 (RPCS3) and for the ones whose list has its own (PS4 / PS5 ports); an add-on's not needed.
+// What each source reads as won is checked by its own tests (tropusr_and_conf, steam_local_files,
+// every_steam_emulator, shadps4..., xenia..., whats_won_in_each_ports_files, ubisoft..., the_ea_apps_log,
+// gog_galaxys_own_record_of_a_game, ra_recent_achievements); here: what's done with it, for each.
+#[test]
+fn every_source_wins_a_trophy_then_the_platinum() {
+    let tr = |id: &str, grade: &str, earned: Option<i64>, addon: bool| Trophy { id: id.into(), name: id.into(), desc: String::new(), grade: grade.into(), hidden: false,
+        earned, icon: String::new(), src: String::new(), pct: None, auto_plat: false, addon };
+    // (store, whether its list has its own Platinum)
+    let sources = [("rpcs3", true), ("steam", false), ("steam (an emulator's files)", false), ("epic", false), ("gog", false), ("gog (GOG Galaxy's own record)", false),
+        ("ra", false), ("ra (a PS1 / PS2 / PSP game of this computer)", false), ("shadps4", true), ("ps4 recomp", true), ("kytyps5", true),
+        ("xenia", false), ("x360 port", false), ("ps3 recomp (its official list)", true), ("ubisoft", false), ("ea", false)];
+    for (src, own_plat) in sources {
+        let store = src.split(' ').next().unwrap();
+        let acc = Accounts { steam_id: "76561197960265829".into(), ra_user: "me".into(), ..Default::default() };
+        let none: HashSet<String> = HashSet::new();
+        let list = |w: &[(&str, i64)]| {
+            let at = |id: &str| w.iter().find(|(i, _)| *i == id).map(|(_, t)| *t);
+            let mut l = vec![tr("A", "B", at("A"), false), tr("B", "S", at("B"), false), tr("C", "G", at("C"), false), tr("D", "B", at("D"), true)];
+            if own_plat { let all = ["A", "B", "C"].iter().all(|i| at(i).is_some()); l.push(tr("P", "P", if all { at("C") } else { None }, false)); }
+            l
+        };
+        let mut rec = Record::default();
+        let set = |rec: &mut Record, w: &[(&str, i64)]| {
+            let mut l = list(w);
+            record_apply(rec, &acc, store, &none, &mut l);
+            if !own_plat { add_platinum("Game", &mut l); }
+            TrophySet { folder: "G".into(), title: "Game".into(), source: store.into(), trophies: l, ..Default::default() }
+        };
+        let s0 = set(&mut rec, &[]);
+        assert!(s0.trophies.iter().all(|t| t.earned.is_none()), "{src}: nothing won yet");
+        assert_eq!(s0.trophies.iter().filter(|t| t.grade == "P").count(), 1, "{src}: one Platinum in the list");
+        // one won
+        let s1 = set(&mut rec, &[("A", 1_700_000_000)]);
+        let n1: Vec<String> = newly_won(&s0, &s1).into_iter().map(|t| t.id).collect();
+        assert_eq!(n1, ["A"], "{src}: one trophy won, its pop-up");
+        // the rest, two between one reading and the next (and the add-on not won): in the order won, the Platinum last
+        let s2 = set(&mut rec, &[("A", 1_700_000_000), ("C", 1_700_000_200), ("B", 1_700_000_100)]);
+        let n2: Vec<String> = newly_won(&s1, &s2).into_iter().map(|t| t.id).collect();
+        let plat = if own_plat { "P" } else { "__platinum" };
+        assert_eq!(n2, ["B", "C", plat], "{src}: the rest one after another, then the Platinum");
+        let p = s2.trophies.iter().find(|t| t.grade == "P").unwrap();
+        assert_eq!(p.earned, Some(1_700_000_200), "{src}: the Platinum on the time of the last one");
+        // read again with nothing new: no pop-up; the files read showing less (deleted): the record keeps them
+        let s3 = set(&mut rec, &[("A", 1_700_000_000), ("C", 1_700_000_200), ("B", 1_700_000_100)]);
+        assert!(newly_won(&s2, &s3).is_empty(), "{src}: nothing new, no pop-up");
+        if !own_plat {
+            let s4 = set(&mut rec, &[]);
+            assert!(s4.trophies.iter().filter(|t| !t.addon).all(|t| t.earned.is_some()), "{src}: kept won when its files show nothing");
+            assert!(newly_won(&s3, &s4).is_empty(), "{src}: and no pop-up again");
+        }
+        // the add-on won afterwards: its pop-up only
+        let s5 = set(&mut rec, &[("A", 1_700_000_000), ("C", 1_700_000_200), ("B", 1_700_000_100), ("D", 1_700_000_300)]);
+        let n5: Vec<String> = newly_won(&s3, &s5).into_iter().map(|t| t.id).collect();
+        assert_eq!(n5, ["D"], "{src}: an add-on's trophy, on its own");
+    }
+}
+
+// A PC game's PlayStation version (Exophase): its trophy page and search read, only its Platinum and
+// its equivalent trophies' grades taken
+#[test]
+fn ps_version_page_search_and_what_is_taken() {
+    use exophase::*;
+    let page = r#"<ul class="list-unordered-base trophy">
+      <li class="award platinum" data-type="platinum" data-average="26.92">
+        <img src="https://m.exophase.com/psn/awards/s/6ddj101g.png?x" alt="">
+        <div class="award-details"><div class="award-title"><a href="https://www.exophase.com/trophy/x/1">A Story All Your Own</a></div>
+        <div class="award-description"><p>Unlocked all trophies.</p></div></div>
+      </li>
+      <li class="award gold secret" data-average="5.1"><a href="/x"><img src="https://m.exophase.com/psn/awards/s/b.png"></a>
+        <div class="award-title"><a href="/t/2">Lord &amp; King&#039;s Gold Medal</a></div><div class="award-description"><p>Beat&nbsp;it.</p></div></li>
+      <li class="award bronze" data-average="91.30"><div class="award-title"><a href="/t/3">The Journey Begins</a></div></li>
+      <li class="other">not a trophy</li>
+    </ul>"#;
+    let l = parse_page(page);
+    assert_eq!(l.iter().map(|t| (t.0.as_str(), t.1.as_str())).collect::<Vec<_>>(),
+        vec![("P", "A Story All Your Own"), ("G", "Lord & King's Gold Medal"), ("B", "The Journey Begins")]);
+    assert_eq!((l[0].2.as_str(), l[0].3.as_str()), ("Unlocked all trophies.", "https://m.exophase.com/psn/awards/s/6ddj101g.png?x"));
+    assert_eq!(l[1].2, "Beat it.");
+    let v: Value = serde_json::from_str(r#"{"success":true,"games":{"list":[
+      {"title":"Soccer Story","environment_slug":"psn","platforms":[{"name":"PS5","slug":"ps5"}],"endpoint_awards":"https://www.exophase.com/game/soccer-story-psn/trophies/"},
+      {"title":"Soccer Story","environment_slug":"steam","platforms":[{"name":"PC"}],"endpoint_awards":"https://www.exophase.com/game/soccer-story-steam/achievements/"}]}}"#).unwrap();
+    let s = parse_search(&v);
+    assert_eq!(s.len(), 1); assert_eq!(s[0].2, vec!["ps5".to_string()]);
+    assert!(parse_search(&serde_json::json!("blocked")).is_empty());
+    assert_eq!(game_key("Soccer Story™ (PS4)"), "soccer story"); assert_eq!(game_key("Persona 4 Golden"), "persona 4 golden");
+    assert_eq!(game_key("Hades PS5 Edition"), "hades");
+    // the PC list: the Platinum the system adds dressed as the PlayStation one; the equivalent's
+    // grade, nothing else of it; the others as they were
+    let look = look_of("Game", "https://www.exophase.com/game/x-psn/trophies/", "Game", "PS5", &l);
+    let tr = |id: &str, name: &str, g: &str| Trophy { id: id.into(), name: name.into(), desc: "PC's own".into(), grade: g.into(), src: format!("https://pc/{id}.png"), ..Default::default() };
+    let mut list = vec![tr("a", "LORD & KING'S GOLD MEDAL", "B"), tr("b", "Something else", "S")];
+    add_platinum("Game", &mut list);
+    assert!(ps_apply(&look, &mut list));
+    assert_eq!((list[0].name.as_str(), list[0].desc.as_str(), list[0].src.as_str(), list[0].grade.as_str()),
+        ("A Story All Your Own", "Unlocked all trophies.", "https://m.exophase.com/psn/awards/s/6ddj101g.png?x", "P"));
+    assert_eq!((list[1].grade.as_str(), list[1].desc.as_str(), list[1].src.as_str()), ("G", "PC's own", "https://pc/a.png"));
+    assert_eq!(list[2].grade, "S");
+    assert!(!ps_apply(&look, &mut list), "the same again: nothing changes");
+    // renamed in the system: the PlayStation Platinum stays its own
+    let mut set = TrophySet { trophies: list.clone(), ..Default::default() };
+    retitle(&mut set, "Other"); assert_eq!(set.trophies[0].name, "A Story All Your Own");
+    // a version without a Platinum: the system's own stays
+    let none = look_of("Game", "p", "Game", "PS4", &l[1..]);
+    let mut list2 = vec![tr("a", "x", "B")]; add_platinum("Game", &mut list2);
+    ps_apply(&none, &mut list2); assert_eq!(list2[0].name, "Game Platinum Trophy");
+}
+// A RetroAchievements game's Platinum: its Completed award's picture (the game's there), also not
+// started; the system's own name and description
+#[test]
+fn ra_platinum_has_its_completed_picture() {
+    let mut l = vec![Trophy { id: "1".into(), name: "A".into(), grade: "B".into(), ..Default::default() },
+        Trophy { id: "__platinum".into(), grade: "P".into(), auto_plat: true, src: "https://media.retroachievements.org/Images/012345.png".into(), ..Default::default() }];
+    add_platinum("Spyro", &mut l);
+    assert_eq!(l.len(), 2);
+    assert_eq!((l[0].name.as_str(), l[0].desc.as_str(), l[0].src.as_str(), l[0].earned), ("Spyro Platinum Trophy", "Unlock all Spyro trophies", "https://media.retroachievements.org/Images/012345.png", None));
+    // read again (the kept list, its Platinum in it): the same; renamed: its name follows
+    add_platinum("Spyro", &mut l); assert_eq!((l.len(), l[0].name.as_str(), l[0].src.is_empty()), (2, "Spyro Platinum Trophy", false));
+    let mut s = TrophySet { trophies: l, ..Default::default() };
+    retitle(&mut s, "Spyro the Dragon"); assert_eq!(s.trophies[0].name, "Spyro the Dragon Platinum Trophy");
+}
+// A trophy page read in the hidden browser window: its trophies as the window's script hands them
+// back (each <li> made again), read as the page's
+#[test]
+fn ps_version_page_from_the_hidden_window() {
+    use exophase::*;
+    let h = r#"<li class="award platinum" data-type="platinum" data-average="1"><img src="https://m.exophase.com/psn/awards/s/p1.png?h"><div class="award-title"><a>Just Monika &amp; &quot;You&quot;</a></div><div class="award-description"><p>Obtain all trophies.</p></div></li><li class="award gold secret" data-type="" data-average="1"><img src="https://m.exophase.com/psn/awards/s/g.png"><div class="award-title"><a>Ending</a></div><div class="award-description"><p>See the end – ü</p></div></li><li class="award bronze" data-type="" data-average="1"><img src="https://m.exophase.com/psn/awards/s/b.png"><div class="award-title"><a>Welcome</a></div><div class="award-description"><p></p></div></li>"#;
+    let l = parse_page(h);
+    assert_eq!(l.iter().map(|t| (t.0.as_str(), t.1.as_str(), t.2.as_str())).collect::<Vec<_>>(),
+        vec![("P", "Just Monika & \"You\"", "Obtain all trophies."), ("G", "Ending", "See the end – ü"), ("B", "Welcome", "")]);
+    assert_eq!(l[0].3, "https://m.exophase.com/psn/awards/s/p1.png?h");
+    assert!(l.iter().all(|t| !t.4), "no DLC told: none");
+    assert!(parse_page("").is_empty());
+}
+// A PlayStation version's DLC packs (the page's groups after the game's own): their trophies told as
+// add-ons in the PC list -- shown after the game's own, not needed for the Platinum --
+#[test]
+fn ps_version_dlc_trophies_are_add_ons() {
+    use exophase::*;
+    let li = |g: &str, n: &str, pack: Option<&str>| format!(r#"<li class="award {g}" data-average="1"{}><img src=""><div class="award-title"><a>{n}</a></div><div class="award-description"><p>d</p></div></li>"#,
+        pack.map(|p| format!(r#" data-dlc="1" data-pack="{p}""#)).unwrap_or_default());
+    let h = [li("platinum", "Plat", None), li("gold", "Base A", None), li("bronze", "Base B", None),
+        li("silver", "Pack One", Some("Uncharted 4: Survival Trophies")), li("bronze", "Pack Two", Some("Uncharted 4: Survival Trophies")),
+        li("bronze", "Other Pack", Some("Lord &amp; King")), li("bronze", "Base B", Some("Lord &amp; King"))].concat();
+    let l = parse_page(&h);
+    assert_eq!(l.iter().map(|t| (t.1.as_str(), t.4, t.5.as_str())).collect::<Vec<_>>(), vec![("Plat", false, ""), ("Base A", false, ""), ("Base B", false, ""),
+        ("Pack One", true, "Uncharted 4: Survival Trophies"), ("Pack Two", true, "Uncharted 4: Survival Trophies"), ("Other Pack", true, "Lord & King"), ("Base B", true, "Lord & King")]);
+    let look = look_of("G", "https://www.exophase.com/game/g-psn/trophies/", "G", "PS4", &l);
+    assert_eq!(look.dlc, vec!["pack one", "pack two", "other pack"], "a name also among the game's own: not a pack's");
+    let tr = |id: &str, name: &str, e: Option<i64>| Trophy { id: id.into(), name: name.into(), grade: "B".into(), earned: e, ..Default::default() };
+    // the game's own won, a pack's not: the Platinum won (before: not, the pack's were needed)
+    let mut list = vec![tr("1", "Base A", Some(100)), tr("2", "Base B", Some(300)), tr("3", "PACK ONE", None), tr("4", "Not on the page", Some(200))];
+    add_platinum("G", &mut list);
+    assert_eq!(list[0].earned, None, "before: every trophy needed");
+    assert!(ps_apply(&look, &mut list));
+    assert_eq!(list.iter().map(|t| (t.id.as_str(), t.addon)).collect::<Vec<_>>(), vec![("__platinum", false), ("1", false), ("2", false), ("3", true), ("4", false)]);
+    assert_eq!(list[0].earned, Some(300), "the Platinum: with the game's own, the last won's date");
+    assert!(!ps_apply(&look, &mut list), "the same again: nothing changes");
+    // read again from its files (add_platinum first, every trophy the game's own): the same
+    for t in list.iter_mut() { t.addon = false; }
+    add_platinum("G", &mut list); assert_eq!(list[0].earned, None);
+    assert!(ps_apply(&look, &mut list)); assert_eq!(list[0].earned, Some(300));
+    // one of the game's own not won: no Platinum
+    list[2].earned = None; for t in list.iter_mut() { t.addon = false; } add_platinum("G", &mut list);
+    ps_apply(&look, &mut list); assert_eq!(list[0].earned, None);
+    // a page with no DLC: none an add-on
+    let plain = look_of("G", "p", "G", "PS4", &l[..3]);
+    assert!(plain.dlc.is_empty());
+    let mut l2 = vec![tr("1", "Base A", Some(1)), tr("3", "Pack One", None)]; add_platinum("G", &mut l2);
+    assert!(!ps_apply(&plain, &mut l2) || l2.iter().all(|t| !t.addon)); assert_eq!(l2[0].earned, None);
+    // kept from before (no "dlc" in the file): read as none
+    let old: PsLook = serde_json::from_str(r#"{"title":"G","page":"p","v":4}"#).unwrap();
+    assert!(old.dlc.is_empty() && !fresh(&old));
+}
+// A PlayStation version found is kept for good; none found is looked for again after 14 days; one
+// kept by an older way of looking (another LOOK_V) is looked for again
+#[test]
+fn ps_version_found_kept_for_good() {
+    use exophase::*;
+    let l = look_of("G", "https://www.exophase.com/game/g-psn/trophies/", "G", "PS4", &[]);
+    let old = |mut l: PsLook, days: i64| { l.checked -= days * 86400; l };
+    assert!(fresh(&old(l.clone(), 400)), "a match, a year later: kept");
+    let none = PsLook { title: "G".into(), checked: now(), v: l.v, ..Default::default() };
+    assert!(fresh(&none) && !fresh(&old(none.clone(), 15)), "none found: 14 days");
+    assert!(!fresh(&PsLook { v: 0, ..l.clone() }), "an older way: looked for again");
+    // (a match from before its DLC packs were read -- LOOK_V 4 --: its page read again; "none found" of
+    // 2 -- before PlayStation's own search --: looked for again; of 4: still good)
+    assert!(!fresh(&PsLook { v: 4, ..l }), "a match without its DLC: read again");
+    assert!(!fresh(&PsLook { v: 2, ..none.clone() }));
+    assert!(!fresh(&PsLook { v: 3, ..none.clone() }), "none found by the first page alone (LOOK_V 3): looked for again");
+    assert!(fresh(&PsLook { v: 4, ..none }), "none found (LOOK_V 4): still good");
+}
+// A game's sets turned Off (Game Settings > Trophies): left out of the list shown, told Off; turned
+// On again, back; a collection kept before its games were sets gets them
+#[test]
+fn trophy_sets_turned_off_are_left_out() {
+    let d = std::env::temp_dir().join(format!("xmb_sets_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
+    let tr = |id: &str| Trophy { id: id.into(), name: id.into(), grade: "B".into(), ..Default::default() };
+    // a RetroAchievements game with a subset
+    let ra = TrophySet { folder: d.display().to_string(), trophies: vec![tr("1"), tr("2"), tr("10"), tr("11")],
+        groups: vec![SetGroup { id: "ra:55".into(), title: "G [Subset - Bonus]".into(), trophies: vec!["10".into(), "11".into()], ..Default::default() }], ..Default::default() };
+    assert_eq!(visible(ra.clone()).trophies.len(), 4, "no game.json: all of it");
+    fs::write(d.join("game.json"), r#"{"title":"G","trophySetsOff":["ra:55"]}"#).unwrap();
+    let v = visible(ra.clone());
+    assert_eq!(v.trophies.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), vec!["1", "2"]);
+    assert!(v.groups[0].off);
+    // a collection: its games by their IDs' start; one Off, out of its parts too
+    let coll = TrophySet { folder: d.display().to_string(), trophies: vec![tr("a:1"), tr("a:2"), tr("b:1")],
+        parts: vec![SetPart { id: "a".into(), title: "A".into(), icon: String::new() }, SetPart { id: "b".into(), title: "B".into(), icon: String::new() }], ..Default::default() };
+    fs::write(d.join("game.json"), r#"{"title":"G","trophySetsOff":["a"]}"#).unwrap();
+    let v = visible(coll.clone());
+    assert_eq!((v.groups.len(), v.trophies.iter().map(|t| t.id.as_str()).collect::<Vec<_>>(), v.parts.len()), (2, vec!["b:1"], 1));
+    fs::write(d.join("game.json"), r#"{"title":"G","trophySetsOff":[]}"#).unwrap();
+    let v = visible(coll);
+    assert_eq!((v.trophies.len(), v.parts.len(), v.groups.iter().any(|g| g.off)), (3, 2, false), "On again: back");
+    let _ = fs::remove_dir_all(&d);
+}
+// A set turned Off: its trophies won give no pop-up (nor count for anything shown); the game's own
+// still do; turned On again, what was won in it is there (no pop-up for it then either: it was
+// won before)
+#[test]
+fn a_set_turned_off_gives_no_pop_ups() {
+    let d = std::env::temp_dir().join(format!("xmb_setpop_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&d); fs::create_dir_all(&d).unwrap();
+    let tr = |id: &str, e: Option<i64>| Trophy { id: id.into(), name: id.into(), grade: "B".into(), earned: e, ..Default::default() };
+    let g = vec![SetGroup { id: "ra:9".into(), title: "Bonus".into(), trophies: vec!["10".into()], ..Default::default() }];
+    let mk = |a: Option<i64>, b: Option<i64>| TrophySet { folder: d.display().to_string(), trophies: vec![tr("1", a), tr("10", b)], groups: g.clone(), ..Default::default() };
+    fs::write(d.join("game.json"), r#"{"trophySetsOff":["ra:9"]}"#).unwrap();
+    let old = mk(None, None);
+    let won: Vec<String> = newly_won(&old, &visible(mk(Some(5), Some(6)))).into_iter().map(|t| t.id).collect();
+    assert_eq!(won, ["1"], "only the game's own");
+    fs::write(d.join("game.json"), r#"{"trophySetsOff":[]}"#).unwrap();
+    // (the list kept as read: the Off set's trophy won in it, its pop-up not given again later)
+    let kept = mk(Some(5), Some(6));
+    assert!(newly_won(&kept, &visible(mk(Some(5), Some(6)))).is_empty());
+    // (game.json broken: everything shown, nothing lost)
+    fs::write(d.join("game.json"), "{broken").unwrap();
+    assert_eq!(visible(mk(None, None)).trophies.len(), 2);
+    let _ = fs::remove_dir_all(&d);
+}
+// Trophy pictures: the larger copies their servers keep, looked for first (Exophase's size folders,
+// the EA app's sizes); none for the others (never made larger here); a picture's size read
+#[test]
+fn trophy_pictures_larger_copies() {
+    assert_eq!(bigger_copies("https://m.exophase.com/psn/awards/s/6ddj101g.png?x"),
+        vec!["https://m.exophase.com/psn/awards/l/6ddj101g.png?x".to_string(), "https://m.exophase.com/psn/awards/m/6ddj101g.png?x".to_string()]);
+    assert_eq!(bigger_copies("https://achievements.gameservices.ea.com/achievements/icons/abc-208.png").first().map(|s| s.as_str()),
+        Some("https://achievements.gameservices.ea.com/achievements/icons/abc-512.png"));
+    for none in ["https://media.retroachievements.org/Badge/123.png", "https://media.retroachievements.org/Images/012345.png",
+        "https://cdn.akamai.steamstatic.com/steamcommunity/public/images/apps/1/a.jpg", "https://m.exophase.com/psn/awards/l/x.png", "C:/RPCS3/TROP001.PNG", ""] {
+        assert!(bigger_copies(none).is_empty(), "{none}");
+    }
+    assert!(bigger_copies("https://m.exophase.com/psn/awards/l/x.png").iter().all(|c| icon_host_ok(c)));
+    assert!(icon_host_ok("https://achievements.gameservices.ea.com/achievements/icons/abc-208.png"));
+    let d = std::env::temp_dir().join(format!("xmb_bigpic_{}", std::process::id())); fs::create_dir_all(&d).unwrap();
+    let f = d.join("p.png");
+    image::RgbaImage::new(240, 240).save(&f).unwrap();
+    assert_eq!(picture_size(&f), Some((240, 240)));
+    fs::write(&f, b"<html>not found</html>").unwrap();
+    assert_eq!(picture_size(&f), None, "an error page isn't taken for a picture");
+    let _ = fs::remove_dir_all(&d);
 }

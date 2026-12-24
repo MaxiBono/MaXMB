@@ -2,6 +2,9 @@
 // the image (ISO 9660), without mounting or extracting it. Only the small files
 // the app needs are read: PS3_GAME's PARAM.SFO, its pictures, preview and music,
 // and its TROPDIR (the game's trophy list), and PS3_DISC.SFB.
+// A PSP game's image (.iso, or compressed: .cso) is read the same way, for
+// its PSP_GAME files, and a PS1 / PS2 game's (.iso, .cso, or a CD read whole: .bin)
+// for its SYSTEM.CNF (which console it's for, see emu/discs.rs).
 //
 // A dumped disc (an "encrypted" ISO, with its .dkey) keeps these files in its
 // first, unencrypted region; one that can't be read is left alone.
@@ -16,12 +19,18 @@ const SECTOR: u64 = 2048;
 #[derive(Debug, Clone)]
 pub struct Entry { pub name: String, pub lba: u64, pub size: u64, pub dir: bool }
 
-pub struct Iso { f: File, block: u64, root: Entry, len: u64 }
+/// What an image is read through: the file itself, or a compressed one (.cso), as plain 2048-byte sectors.
+pub trait Source: Read + Seek + Send {}
+impl<T: Read + Seek + Send> Source for T {}
+
+pub struct Iso { f: Box<dyn Source>, block: u64, root: Entry, len: u64 }
 
 impl Iso {
     pub fn open(path: &Path) -> Option<Iso> {
-        let mut f = File::open(path).ok()?;
-        let len = f.metadata().ok()?.len();
+        let (f, len) = source(path)?;
+        Iso::from_source(f, len)
+    }
+    fn from_source(mut f: Box<dyn Source>, len: u64) -> Option<Iso> {
         // (the primary volume descriptor: sector 16, "CD001")
         let mut pvd = [0u8; 2048];
         f.seek(SeekFrom::Start(16 * SECTOR)).ok()?;
@@ -83,6 +92,100 @@ fn record(r: &[u8]) -> Option<Entry> {
     let name = match raw { [0] => ".".to_string(), [1] => "..".to_string(),
         _ => { let s = String::from_utf8_lossy(raw).to_string(); s.split(';').next().unwrap_or("").trim_end_matches('.').to_string() } };
     Some(Entry { name, lba, size, dir })
+}
+
+/// An image as plain 2048-byte sectors, and how long it is that way: a
+/// compressed PSP image (.cso), a CD read whole (.bin / .img: 2352-byte sectors), or the file itself (.iso).
+fn source(path: &Path) -> Option<(Box<dyn Source>, u64)> {
+    let mut f = File::open(path).ok()?;
+    let len = f.metadata().ok()?.len();
+    let mut head = [0u8; 16];
+    let n = f.read(&mut head).ok()?;
+    f.seek(SeekFrom::Start(0)).ok()?;
+    if n >= 4 && &head[0..4] == b"CISO" { let c = Cso::open(f)?; let l = c.total; return Some((Box::new(c), l)); }
+    if n == 16 && head[0..12] == RAW_SYNC {
+        // (each sector's own data after its sync, address and mode: 16 bytes in, 24 for a mode 2 one, as a PS1's)
+        let data = if head[15] == 2 { 24 } else { 16 };
+        let total = len / RAW_SECTOR * SECTOR;
+        return Some((Box::new(RawCd { f, data, total, pos: 0 }), total));
+    }
+    Some((Box::new(f), len))
+}
+
+/// The start of every sector of a CD read whole (a PS1 game's .bin).
+const RAW_SYNC: [u8; 12] = [0, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0];
+const RAW_SECTOR: u64 = 2352;
+/// A CD read whole (.bin): each 2352-byte sector's 2048 bytes of data, one after another.
+struct RawCd { f: File, data: u64, total: u64, pos: u64 }
+impl Read for RawCd {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.total { return Ok(0); }
+        let (s, off) = (self.pos / SECTOR, self.pos % SECTOR);
+        let n = (buf.len() as u64).min(SECTOR - off).min(self.total - self.pos) as usize;
+        self.f.seek(SeekFrom::Start(s * RAW_SECTOR + self.data + off))?;
+        let got = self.f.read(&mut buf[..n])?;
+        self.pos += got as u64;
+        Ok(got)
+    }
+}
+impl Seek for RawCd {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        if let SeekFrom::Start(p) = to { self.pos = p; Ok(p) } else { Err(std::io::ErrorKind::Unsupported.into()) }
+    }
+}
+
+/// A compressed PSP image (CISO: blocks deflated one by one, an index of where each starts).
+struct Cso { f: File, block: u64, align: u32, index: Vec<u32>, total: u64, pos: u64, cache: Option<(u64, Vec<u8>)> }
+impl Cso {
+    fn open(mut f: File) -> Option<Cso> {
+        let mut h = [0u8; 24];
+        f.read_exact(&mut h).ok()?;
+        let total = u64::from_le_bytes(h[8..16].try_into().ok()?);
+        let block = u32::from_le_bytes(h[16..20].try_into().ok()?) as u64;
+        let align = h[21] as u32;
+        if block == 0 || block > 1 << 20 || align > 16 { return None; }
+        let n = total.div_ceil(block) as usize + 1;
+        if n > 1 << 24 { return None; }
+        let mut raw = vec![0u8; n * 4];
+        f.read_exact(&mut raw).ok()?;
+        let index = raw.chunks_exact(4).map(|c| u32::from_le_bytes([c[0], c[1], c[2], c[3]])).collect();
+        Some(Cso { f, block, align, index, total, pos: 0, cache: None })
+    }
+    fn load(&mut self, b: u64) -> std::io::Result<()> {
+        if self.cache.as_ref().map(|c| c.0) == Some(b) { return Ok(()); }
+        let bad = || std::io::Error::from(std::io::ErrorKind::InvalidData);
+        let (a, z) = (*self.index.get(b as usize).ok_or_else(bad)?, *self.index.get(b as usize + 1).ok_or_else(bad)?);
+        let start = ((a & 0x7fff_ffff) as u64) << self.align;
+        let end = ((z & 0x7fff_ffff) as u64) << self.align;
+        let mut raw = Vec::new();
+        self.f.seek(SeekFrom::Start(start))?;
+        (&mut self.f).take(end.saturating_sub(start).min(self.block * 2)).read_to_end(&mut raw)?;
+        let data = if a & 0x8000_0000 != 0 { raw.truncate(self.block as usize); raw } else {
+            let mut out = Vec::with_capacity(self.block as usize);
+            flate2::read::DeflateDecoder::new(&raw[..]).take(self.block).read_to_end(&mut out)?;
+            out
+        };
+        self.cache = Some((b, data));
+        Ok(())
+    }
+}
+impl Read for Cso {
+    fn read(&mut self, buf: &mut [u8]) -> std::io::Result<usize> {
+        if self.pos >= self.total { return Ok(0); }
+        let (b, off) = (self.pos / self.block, (self.pos % self.block) as usize);
+        self.load(b)?;
+        let data = &self.cache.as_ref().unwrap().1;
+        let n = buf.len().min(data.len().saturating_sub(off));
+        if n == 0 { return Ok(0); }
+        buf[..n].copy_from_slice(&data[off..off + n]);
+        self.pos += n as u64;
+        Ok(n)
+    }
+}
+impl Seek for Cso {
+    fn seek(&mut self, to: SeekFrom) -> std::io::Result<u64> {
+        if let SeekFrom::Start(p) = to { self.pos = p; Ok(p) } else { Err(std::io::ErrorKind::Unsupported.into()) }
+    }
 }
 
 /// The Title ID in a PS3_DISC.SFB (its "TITLE_ID" field: BLUS12345-…).

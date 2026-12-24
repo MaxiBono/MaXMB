@@ -1,5 +1,5 @@
 //! Secrets kept in the system's plain data files, sealed with Windows' own data protection
-//! (DPAPI, as content\data\accounts.dat is: only this Windows user on this computer can read
+//! (DPAPI, as content\Data\accounts.dat is: only this Windows user on this computer can read
 //! them): the game databases' API keys (settings.json). (The local accounts -- the users'
 //! saved Sign-In, users.json, and the local PlayStation®Network accounts' IDs and passwords,
 //! psn.json -- are written plain, to be read in the files: users.rs, psn.rs. The linked

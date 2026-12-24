@@ -264,6 +264,34 @@ export const BrowserMethods = {
     osk.open(null, { title, initial: value, password }, (t) => finish(String(t ?? "")), () => finish(null));
   },
 
+  // A sign-in window's on-screen keyboard (a text field chosen there with ✕, or △; browser/signin.rs): the
+  // window steps aside, this opens in front; done, what's typed is handed back -- put in the field chosen
+  // by the page's own value setter, as the browser's helper does -- and dropped here (never kept, never
+  // in the log)
+  // (value: the field's own text, a text field's -- never a password's --: the keyboard starts with it,
+  // as the browser's does; what's done replaces it)
+  // (snap: the screen as it was, the sign-in page in it -- shown behind the keyboard while the window
+  // steps aside, as the browser's page is; it goes once the window is back over it)
+  async _signinOsk(password, value = "", snap = null) {
+    if (this._signinKb) return;
+    const osk = this._siOsk || (this._siOsk = new OnScreenKeyboard(this.audio));
+    this._signinKb = osk;
+    let pic = null;
+    if (snap) {
+      pic = document.getElementById("browser-snap");
+      if (!pic) { pic = document.createElement("img"); pic.id = "browser-snap"; pic.alt = ""; document.body.appendChild(pic); }
+      pic.classList.remove("under");
+      try { bumpAsset(snap); pic.src = assetUrl(snap); await pic.decode().catch(() => {}); pic.classList.add("show"); } catch (e) {}
+    }
+    const done = (t) => {
+      if (this._signinKb !== osk) return;
+      osk.close();
+      this._signinKb = null;
+      call("signin_type", { text: t }).catch(() => {}).finally(() => { if (pic) setTimeout(() => { if (!this._signinKb) pic.classList.remove("show"); }, 250); });
+    };
+    osk.open(null, { title: "Enter Text", initial: password ? "" : String(value || ""), password: !!password }, (t) => done(String(t ?? "")), () => done(null));
+  },
+
   // ---- the XMB chrome around the panel (as on the PS3 browser): a grey bar on
   // top with the www icon, page title and address, a grey bar at the bottom
   // with the hovered link, and the spinning loader while LibreWolf starts.
@@ -305,6 +333,37 @@ export const BrowserMethods = {
     set(".br-name", title);
     set(".br-url", url);
     set(".br-status", st.hover || "");   // (scrolls too when it's wider than the screen)
+  },
+  // A sign-in window (Linked Accounts: Epic Games, GOG; accounts.rs) shown as the browser's page is: the
+  // browser's screen around it -- its grey bars, the page's title and address on the top one, the clock
+  // turning while it loads --; the Account Management menus as they were after.
+  _signinChrome(on) {
+    const b = document.body.classList;
+    if (on) {
+      if (this._signinOn) return;
+      this._signinOn = { menuOpen: b.contains("menu-open") };
+      this._showBrowserChrome();
+      b.add("signin-open");
+      this._signinMeta({ title: "Sign In", url: "" });
+      return;
+    }
+    const was = this._signinOn;
+    if (!was) return;
+    this._signinOn = null;
+    const el = document.getElementById("browser");
+    if (el && !this._browserActive) { el.classList.remove("show"); el.innerHTML = ""; }
+    b.remove("signin-open", "browser-open", "clock-loading");
+    if (!was.menuOpen) b.remove("menu-open");
+  },
+  // (the sign-in page's title, address and loading: "xmb-signin-meta", accounts.rs)
+  _signinMeta(p) {
+    if (!this._signinOn || !p) return;
+    const el = document.getElementById("browser");
+    if (!el) return;
+    const set = (sel, txt) => { const n = el.querySelector(sel); if (n && n._txt !== txt) { n._txt = txt; n.textContent = txt; scanMarquees(el); } };
+    if (typeof p.title === "string") set(".br-name", p.title);
+    if (typeof p.url === "string" && !/^(about:|https:\/\/maxmb\.invalid)/.test(p.url)) set(".br-url", p.url);
+    if (typeof p.loading === "boolean") document.body.classList.toggle("clock-loading", p.loading);
   },
   _hideBrowserChrome() {
     const el = document.getElementById("browser");

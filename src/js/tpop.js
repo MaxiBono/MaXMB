@@ -12,7 +12,7 @@ const words = (s) => String(s ?? "").split(/(\s+)/).map((w) => /^\s*$/.test(w) ?
 
 export function popHTML(p) {
   if (p.kind === "trophy") {
-    const icon = p.autoPlat ? gradeIcon("P") : p.icon ? assetUrl(p.icon) : gradeIcon(p.grade);
+    const icon = p.icon ? assetUrl(p.icon) : gradeIcon(p.autoPlat ? "P" : p.grade);
     return `<div class="tpop-icon"><img src="${icon}" alt=""></div><div class="tpop-text"><div class="tpop-l1">You have earned a trophy.</div>`
       + `<div class="tpop-l2"><img class="tpop-glyph" src="${gradeIcon(p.grade)}" alt=""><span class="tpop-name">${words(p.name)}</span></div></div>`;
   }

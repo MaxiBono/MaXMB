@@ -654,10 +654,10 @@ function createParticlesLayer(gl, canvas, settings) {
      in float vAlpha; out vec4 oColor; uniform float particleOpacity; uniform vec3 uColor; uniform float uStraight;
      void main(){
        vec2 c=gl_PointCoord*2.0-1.0; float d=dot(c,c); if(d>1.0) discard;
-       float sparkle=(1.0-d)*(1.0-d); float a=vAlpha*particleOpacity*sparkle;
-       // over a see-through background (a picture or a theme behind) the canvas
-       // keeps straight colour: the sparkle's full colour, its glow in alpha
-       oColor=vec4(mix(uColor*a,uColor,uStraight),a); }`);
+       float sparkle=(1.0-d)*(1.0-d); float a=min(1.0,vAlpha*particleOpacity*sparkle);
+       // over a see-through background (a picture or a theme behind): its colour, its glow in
+       // alpha, laid over what's there (render()): alone, the sparkle shows as colour x glow
+       oColor=uStraight>0.5?vec4(uColor,a):vec4(uColor*a,a); }`);
   const vao = gl.createVertexArray();
   const buf = gl.createBuffer();
   const seedLoc = aloc(gl, prog, "aSeed");
@@ -691,11 +691,16 @@ function createParticlesLayer(gl, canvas, settings) {
     // becoming solid dark specks that hide the background image.
     gl.enable(gl.BLEND);
     if (opts.wallpaper) {
-      // straight colour: the brighter of the sparkle and what's there, alpha adds up
-      gl.blendEquationSeparate(gl.MAX, gl.FUNC_ADD); gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
+      // straight colour, laid over what's there by its glow: alone, the sparkle shows its colour
+      // times its glow; over the wave, it fades into it at its edge. (The brighter of the two
+      // instead -- MAX -- made the whole round of a sparkle white over the wave, its faint edge
+      // too: a white ring round each sparkle over a picture or a PS3 theme.)
+      gl.blendEquation(gl.FUNC_ADD); gl.blendFuncSeparate(gl.SRC_ALPHA, gl.ONE_MINUS_SRC_ALPHA, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     } else gl.blendFuncSeparate(gl.ONE, gl.ONE, gl.ONE, gl.ONE_MINUS_SRC_ALPHA);
     gl.useProgram(prog);
     gl.uniform1f(U.straight, opts.wallpaper ? 1 : 0);
+    // (behind a blurred menu the sparkles are drawn as they always are: only the menu blur
+    // softens them, as the Original wave's)
     gl.uniform1f(U.time, timeSec); gl.uniform1f(U.flowSpeed, settings.flowSpeed);
     gl.uniform1f(U.ratio, Math.max(1.0, Math.min(aspect, 2.0)) * 0.375);
     gl.uniform1f(U.opacity, settings.opacity);
@@ -729,7 +734,11 @@ export class RealWave {
     this.ok = false;
     this._loop = this._loop.bind(this);
     try {
-      const gl = canvas.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: false, powerPreference: "high-performance" });
+      // (premultiplied: what's drawn over a see-through background -- a picture, a PS3 theme --
+      // is laid over it with its own colour, as the menu blur blurs it too; kept "straight", the
+      // page multiplied the colour by its alpha a second time: the wave and its fill showed
+      // as a dark band over the picture, plain when blurred, and the sparkles faded)
+      const gl = canvas.getContext("webgl2", { antialias: true, alpha: true, premultipliedAlpha: true, powerPreference: "high-performance" });
       if (!gl) return;
       this.gl = gl;
       gl.getExtension("OES_texture_float_linear");

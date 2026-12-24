@@ -11,6 +11,7 @@
 import { Archive, parseMnu, decodeDds } from "./formats.js";
 import { parseProgram, transpile } from "./rsx.js";
 import { fetchPs3File } from "./files.js";
+import { logLine } from "../api.js";
 
 const FILES = ["CANYON_LINE", "CANYON_TERRAIN", "CANYON_BLUR", "CANYON_CAMERA", "CANYON_COLOUR", "CANYON_FOG"];
 const W = 128, ROWS = 128, VF = 12;            // columns, rows, floats per vertex (pos, nrm, crd)
@@ -57,6 +58,10 @@ function patch(src, from, to) {
 // surfaces): here all of them are the screen's way up. Its pyramid is a 3D texture.
 function layerBlurFP(src) {
   src = patch(src, "precision highp sampler2D;", "precision highp sampler2D;\nprecision highp sampler3D;");
+  // (its noise and dither go by the screen's pixels: at more than 1080 lines they go by a 1080-line
+  // grid -- GridK --, so the grain is the size it was there, only the picture sharper)
+  src = patch(src, "uniform vec2 ResRecip;", "uniform vec2 ResRecip;\nuniform float GridK;");
+  src = patch(src, "t = gl_FragCoord;", "t = vec4(gl_FragCoord.xy * GridK, gl_FragCoord.zw);");
   src = patch(src, "t = -((R2).yyyy) + (vec4(0.0, 1.0, 0.0, 0.0)).yyyy;", "t = (R2).yyyy;");
   src = patch(src, "t = -((R2).wwww) + (vec4(1.0, 0.0, 0.0, 0.0)).xxxx;", "t = (R2).wwww;");
   return patch(src, "texture(Tex, (R3).xy)", "texture(Tex, (R3).xyz)");
@@ -324,14 +329,25 @@ export class Canyon {
     if (!o) return; const gl = this.gl;
     gl.deleteFramebuffer(o.fb); if (o.tex) gl.deleteTexture(o.tex); if (o.rb) gl.deleteRenderbuffer(o.rb); if (o.db) gl.deleteRenderbuffer(o.db);
   }
+  // Drawn at the system's resolution: the screen's own pixels, or Display Settings > Resolution's
+  // in full screen (__xmbRenderScale, as the waves); only as big as the graphics card allows, and
+  // brought down to 1080 lines if it can't keep the console's 60 frames a second there (_pace)
   _resize() {
-    const c = this.canvas, dpr = window.devicePixelRatio || 1;
-    let w = Math.max(1, Math.round(c.clientWidth * dpr)), h = Math.max(1, Math.round(c.clientHeight * dpr));
-    const k = Math.min(1, 1920 / w, 1080 / h); w = Math.max(1, Math.round(w * k)); h = Math.max(1, Math.round(h * k));
+    const c = this.canvas, gl = this.gl, rs = window.__xmbRenderScale || 0, dpr = window.devicePixelRatio || 1;
+    const px = rs ? dpr * rs : dpr;
+    let w = Math.max(1, Math.round(c.clientWidth * px)), h = Math.max(1, Math.round(c.clientHeight * px));
+    this.nativeH = h;
+    const max = this._max ||= Math.min(gl.getParameter(gl.MAX_RENDERBUFFER_SIZE) || 4096, gl.getParameter(gl.MAX_TEXTURE_SIZE) || 4096);
+    const k = Math.min(1, max / w, max / h, this._capH ? this._capH / h : 1);
+    w = Math.max(1, Math.round(w * k)); h = Math.max(1, Math.round(h * k));
     if (w === this.w && h === this.h) return;
     c.width = w; c.height = h; this.w = w; this.h = h;
-    for (const o of new Set([this.ms, this.S, this.F, this.B0, this.B1])) this._free(o);
-    const gl = this.gl, samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
+    this._logSize = true;
+    for (const o of new Set([this.ms, this.S, this.F, this.B0, this.B1, this.Sd])) this._free(o);
+    // (above 1080 lines, the blur pyramid is made from the picture brought to 1080 lines first, as
+    // it was made from before: its four taps a texel see the picture as they did)
+    this.Sd = h > 1080 ? this._target(Math.max(1, Math.round(w * 1080 / h)), 1080) : null;
+    const samples = Math.min(4, gl.getParameter(gl.MAX_SAMPLES) || 0);
     this.S = this._target(w, h, !samples); this.F = this._target(w, h);
     this.ms = samples ? this._target(w, h, true, samples) : this.S;
     const bh = Math.max(1, Math.round(h * 512 / w));
@@ -423,6 +439,11 @@ export class Canyon {
     //    it's averaged, not blurred), then each slice is the one before blurred 1, 2 and 4 texels
     //    wide (matched to the console's video: one step sharper than before, no ghost of blur)
     let src = this.S.tex, k = 0;
+    if (this.Sd) {
+      gl.bindFramebuffer(gl.READ_FRAMEBUFFER, this.S.fb); gl.bindFramebuffer(gl.DRAW_FRAMEBUFFER, this.Sd.fb);
+      gl.blitFramebuffer(0, 0, w, h, 0, 0, this.Sd.w, this.Sd.h, gl.COLOR_BUFFER_BIT, gl.LINEAR);
+      src = this.Sd.tex;
+    }
     for (let s = 0; s < 4; s++) {
       const dst = this.dof[k];
       const K = PYRAMID[s]; this._blurPass(src, dst, K / 256, K / 144);
@@ -439,7 +460,9 @@ export class Canyon {
     gl.useProgram(pl.p);
     gl.uniform1f(ul.LOD, P("CANYON_BLUR.LOD"));
     gl.uniform1f(ul.Feedback, P("CANYON_BLUR.FEEDBACK"));
-    gl.uniform2f(ul.ResRecip, 1 / w, 1 / h);
+    const gk = h > 1080 ? 1080 / h : 1;
+    if (ul.GridK) gl.uniform1f(ul.GridK, gk);
+    gl.uniform2f(ul.ResRecip, 1 / (w * gk), 1 / (h * gk));
     gl.uniform3f(ul.NoiseUV, rnd() * 0.5 + 0.5, rnd() * 0.5 + 0.5, 1 / 128);
     gl.uniform2f(ul.FeedbackScale, P("CANYON_BLUR.FEEDBACK X"), P("CANYON_BLUR.FEEDBACK Y"));
     gl.uniform2f(ul.FeedbackRot, Math.sin(rot), Math.cos(rot));
@@ -472,17 +495,23 @@ export class Canyon {
       let n = 0;
       if (this.acc >= STEP) {
         const s = this.spectrum ? this.spectrum.read() : null, z = s ? null : new Float32Array(256);
-        while (this.acc >= STEP && n < 4) { this._morph(STEP); this._step(STEP, s ? s.L : z, s ? s.R : z); this.acc -= STEP; n++; }
-        if (n === 4) this.acc = 0;
+        // (every step of the time gone by, so the terrain keeps the music's time however slow the
+        // drawing -- a step is a few hundredths of a millisecond --; at most the quarter second a
+        // frame is counted as, after the window was held up)
+        while (this.acc >= STEP && n < 15) { this._morph(STEP); this._step(STEP, s ? s.L : z, s ? s.R : z); this.acc -= STEP; n++; }
+        if (n === 15) this.acc = 0;
       }
       // (drawn about 60 times a second, like the console, however fast the screen: a
       // faster one (or V-Sync off) doesn't redraw the same picture, and the blur's
       // trail fades at the console's pace)
       if (now - this._drawn < 12.5) return;
       this._drawn = now;
-      try { this.render(); } catch (e) { console.warn("Canyon:", e); this.stop(); if (this.onError) this.onError(e); }
+      if (this._frameAt) { this._frameAt.push(performance.now()); if (this._frameAt.length > 240) this._frameAt.splice(0, 120); }
+      try { this.render(); } catch (e) { console.warn("Canyon:", e); this.stop(); if (this.onError) this.onError(e); return; }
+      this._pace(now);
     };
-    this._drawn = 0;
+    this._drawn = 0; this._paceFrom = 0;
+    this._watchBusy();
     this.raf = requestAnimationFrame(loop);
   }
   // (made ready while hidden: its programs compiled and its pictures made at the screen's
@@ -495,9 +524,41 @@ export class Canyon {
       gl.bindFramebuffer(gl.FRAMEBUFFER, null);
     } catch (e) {}
   }
+  // Its pace, every 3 seconds: drawn fewer than 50 times a second at more than 1080 lines, it's
+  // drawn at 1080 lines from then on (as before), so it moves as smoothly as it did. Seconds when
+  // the page was busy with other work (its long tasks) don't count.
+  // What it's drawn at, and why, goes in the log.
+  _pace(now) {
+    if (this._logSize && this.w) { this._logSize = false; logLine("info", `Canyon: drawn at ${this.w} x ${this.h}`); }
+    if (!this._paceFrom) { this._paceFrom = now; this._paceN = 0; this._paceBusy = this._busy || 0; return; }
+    this._paceN++;
+    const span = now - this._paceFrom;
+    if (span < 3000) return;
+    const busy = (this._busy || 0) - this._paceBusy, fps = this._paceN / ((span - Math.min(busy, span * 0.9)) / 1000);
+    this._paceFrom = 0;
+    this.fps = fps;
+    if (busy > span * 0.25 || fps >= 50 || this.h <= 1080) return;
+    logLine("info", `Canyon: ${fps.toFixed(0)} frames a second at ${this.w} x ${this.h}: drawn at 1080 lines from now on`);
+    this._capH = 1080;
+  }
+  _watchBusy() {
+    if (this._busyObs !== undefined) return;
+    this._busy = 0; this._busyObs = null;
+    try {
+      if ((PerformanceObserver.supportedEntryTypes || []).includes("longtask")) {
+        // (a long task holding one of its own frames is its own: not the page's other work)
+        this._frameAt = [];
+        this._busyObs = new PerformanceObserver((l) => {
+          for (const e of l.getEntries()) { const a = e.startTime, z = a + e.duration; if (!this._frameAt.some((t) => t >= a && t <= z)) this._busy += e.duration; }
+        });
+        this._busyObs.observe({ type: "longtask" });
+      }
+    } catch (e) { this._busyObs = null; }
+  }
   stop() { if (this.raf) cancelAnimationFrame(this.raf); this.raf = 0; }
   destroy() {
     this.stop();
+    try { this._busyObs && this._busyObs.disconnect(); } catch (e) {}
     const ext = this.gl.getExtension("WEBGL_lose_context"); if (ext) ext.loseContext();
   }
 }

@@ -46,6 +46,38 @@ pub fn set_in_game(on: bool) {
     let _ = was;
 }
 
+/// The window's own thread watched (every 2 s, asked to answer): stuck for more than 3 s, logged once
+/// -- when it started, in a game or not, what was in front --, and again when it answers, with how long
+/// it was stuck. A stuck window thread is MaXMB frozen: nothing it shows or does goes on.
+pub fn start_thread_watch(app: AppHandle) {
+    std::thread::spawn(move || {
+        let mut stuck_since: Option<std::time::Instant> = None;
+        loop {
+            std::thread::sleep(std::time::Duration::from_secs(2));
+            let (tx, rx) = std::sync::mpsc::channel();
+            let t0 = std::time::Instant::now();
+            if app.run_on_main_thread(move || { let _ = tx.send(()); }).is_err() { return; }
+            let mut answered = rx.recv_timeout(std::time::Duration::from_secs(3)).is_ok();
+            if !answered && stuck_since.is_none() {
+                stuck_since = Some(t0);
+                #[cfg(windows)]
+                let front = { let p = win::foreground_pid(); p.map(|p| win::name_of(&win::processes(true), p)).unwrap_or_else(|| "nothing".into()) };
+                #[cfg(not(windows))]
+                let front = String::from("not known");
+                crate::log::line("ERROR", "system", &format!("MaXMB's window thread hasn't answered for 3 s (in a game: {}; in front: {front}): MaXMB is frozen until it does",
+                    if in_game() { "yes" } else { "no" }));
+            }
+            // (stuck: waits for its answer, however long it takes)
+            if !answered && stuck_since.is_some() { answered = rx.recv().is_ok(); }
+            if answered {
+                if let Some(t) = stuck_since.take() {
+                    crate::log::line("WARN", "system", &format!("MaXMB's window thread answers again, after {} s stuck", t.elapsed().as_secs()));
+                }
+            }
+        }
+    });
+}
+
 /// Make the app the foreground window again (and focus its page), so the
 /// controller works on it at once. Windows hands the foreground back to the
 /// app a moment after a folder / file window closes (or may give it to the
@@ -69,10 +101,16 @@ pub fn bring_to_front(app: &AppHandle) {
     });
 }
 #[cfg(windows)]
-fn main_hwnd(app: &AppHandle) -> Option<isize> {
+pub(crate) fn main_hwnd(app: &AppHandle) -> Option<isize> {
     // (asked each time: the window may have been made anew)
     let h = app.get_webview_window("main")?.hwnd().ok()?.0 as isize;
     (h != 0).then_some(h)
+}
+/// The app's window and its page given the focus, once (on the window's thread): the page then gets
+/// the controller (MaXMB's on-screen keyboard for a sign-in window, browser/signin.rs).
+pub fn focus_page(app: &AppHandle) {
+    let a = app.clone();
+    let _ = app.run_on_main_thread(move || front_now(&a));
 }
 fn front_now(app: &AppHandle) {
     if let Some(w) = app.get_webview_window("main") {
@@ -148,9 +186,14 @@ fn return_from_game(app: &AppHandle, why: &str) {
         let (tx, rx) = std::sync::mpsc::channel();
         let _ = app.run_on_main_thread(move || { let _ = tx.send(()); });
         let thread_ok = rx.recv_timeout(std::time::Duration::from_secs(2)).is_ok();
-        crate::log::line("WARN", "game", &format!("the page didn't answer after the game ({}; {}): the window is made anew",
-            if thread_ok { "the window answers" } else { "the window doesn't answer either" }, webview_state()));
         crash_reports(&app);
+        if !thread_ok {
+            // (the window's own thread stuck: nothing can be done with any window then -- making it anew
+            // only failed, "a webview with label main already exists" --; see the watchdog's lines)
+            crate::log::line("ERROR", "game", &format!("the page didn't answer after the game, and the window's own thread doesn't either ({}): it can't be made anew -- MaXMB has to be restarted", webview_state()));
+            return;
+        }
+        crate::log::line("WARN", "game", &format!("the page didn't answer after the game (the window answers; {}): the window is made anew", webview_state()));
         remake_window(&app);
     });
 }
@@ -364,9 +407,14 @@ pub fn watch_game(app: AppHandle, pid: Option<u32>, dir: Option<PathBuf>, hide_p
                 web_was = web_now;
                 last = now.clone();
                 if let Some(h) = look.hand_to {
-                    crate::log::line("INFO", "game", &format!("the game's window opened without the focus (it was with {}): it's given the focus",
-                        front.map(|f| win::name_of(&now, f)).unwrap_or_else(|| "nothing".into())));
-                    win::force_foreground(h);
+                    let who = front.map(|f| win::name_of(&now, f)).unwrap_or_else(|| "nothing".into());
+                    // (a window that doesn't answer -- its program closing, or stuck --: left alone)
+                    if win::answers(h) {
+                        crate::log::line("INFO", "game", &format!("the game's window opened without the focus (it was with {who}): it's given the focus"));
+                        win::force_foreground(h);
+                    } else {
+                        crate::log::line("INFO", "game", &format!("the game's window, without the focus (it's with {who}), doesn't answer (its program closing or stuck): not given the focus"));
+                    }
                 }
                 if look.hide_page && hide_page {
                     // The game is running: the page is hidden until it ends (the
@@ -511,64 +559,16 @@ pub fn hand_off(front: Option<u32>, game: &[u32], window: isize, handed: isize) 
 }
 
 #[cfg(test)]
-mod watch_tests {
-    use super::*;
-    const OWN: u32 = 99;
-    #[test]
-    fn back_in_the_app_while_the_game_still_runs() {
-        let mut b = BackWatch::default();
-        assert!(!b.look(Some(OWN), OWN, false, true, true));        // the app in front before the game took it: nothing
-        assert!(!b.look(Some(20), OWN, true, true, true));         // the game in front
-        assert!(!b.look(Some(OWN), OWN, false, true, true));        // Alt+Tab back to the app: first look
-        assert!(b.look(Some(OWN), OWN, false, true, true));         // second look: back
-    }
-    #[test]
-    fn not_back_while_the_game_is_loading_or_just_started() {
-        let mut b = BackWatch::default();
-        assert!(!b.look(Some(20), OWN, true, false, true));        // a launcher in front, the game not seen yet
-        assert!(!b.look(Some(OWN), OWN, false, false, true));
-        assert!(!b.look(Some(OWN), OWN, false, false, true));       // still loading: stays in game mode
-        let mut b = BackWatch::default();
-        assert!(!b.look(Some(20), OWN, true, true, false));
-        assert!(!b.look(Some(OWN), OWN, false, true, false));
-        assert!(!b.look(Some(OWN), OWN, false, true, false));       // the first seconds: stays
-    }
-    #[test]
-    fn a_launchers_window_closing_isnt_the_user_coming_back() {
-        // Steam's "launching" box in front (11), the game's program running but its
-        // window not shown yet (slow PC); the box closes and Windows hands the front
-        // back to the app: game mode stays
-        let mut b = BackWatch::default();
-        assert!(!b.look(Some(11), OWN, false, true, true));
-        for _ in 0..5 { assert!(!b.look(Some(OWN), OWN, false, true, true)); }
-        // the game's window at last, then the user back in the app: back
-        assert!(!b.look(Some(20), OWN, true, true, true));
-        assert!(!b.look(Some(OWN), OWN, false, true, true));
-        assert!(b.look(Some(OWN), OWN, false, true, true));
-    }
+#[path = "focus_watch_tests.rs"]
+mod watch_tests;
 
-    #[test]
-    fn a_short_visit_to_the_app_doesnt_end_the_game() {
-        let mut b = BackWatch::default();
-        assert!(!b.look(Some(20), OWN, true, true, true));
-        assert!(!b.look(Some(OWN), OWN, false, true, true));        // one look only (the game's window closing and opening)
-        assert!(!b.look(Some(20), OWN, true, true, true));         // the game in front again
-        assert!(!b.look(Some(OWN), OWN, false, true, true));
-        assert!(!b.look(None, OWN, false, true, true));             // no window in front: starts over
-        assert!(!b.look(Some(OWN), OWN, false, true, true));
-        assert!(b.look(Some(OWN), OWN, false, true, true));
-    }
-    #[test]
-    fn the_games_window_gets_the_focus_once() {
-        let game = [20, 21];
-        assert!(hand_off(Some(40), &game, 7, 0));             // opened while the touchpad helper had the focus
-        assert!(hand_off(Some(OWN), &game, 7, 0));            // or the app
-        assert!(hand_off(None, &game, 7, 0));                 // or nothing
-        assert!(!hand_off(Some(21), &game, 7, 0));            // the game already has it
-        assert!(!hand_off(Some(40), &game, 7, 7));            // given already: the user's choice is left alone
-        assert!(hand_off(Some(40), &game, 8, 7));             // a new window of the game (a launcher, then the game)
-        assert!(!hand_off(Some(40), &game, 0, 0));            // no window yet
-    }
+/// The command lines of the programs running from inside a folder (a collection port's runtime:
+/// which of its games it runs, trophies/psports.rs).
+pub fn command_lines_in(dir: &std::path::Path) -> Vec<String> {
+    #[cfg(windows)]
+    { win::command_lines_in(dir) }
+    #[cfg(not(windows))]
+    { let _ = dir; Vec::new() }
 }
 
 /// A running process, as the game's follower sees it: its id, its parent's,
@@ -632,238 +632,12 @@ impl Follow {
 }
 
 #[cfg(test)]
-mod follow_tests {
-    use super::*;
-    fn p(pid: u32, parent: u32, path: &str) -> Proc { Proc { pid, parent, path: Some(path.into()) } }
-    #[test]
-    fn follows_the_game_not_programs_already_running() {
-        let before = vec![p(10, 1, r"C:\Program Files\Discord\discord.exe"), p(11, 1, r"C:\Steam\steam.exe"), p(12, 1, r"C:\EAC\eac.exe")];
-        // a Steam game: no process of its own known, its folder known
-        let mut f = Follow::new(None, Some(std::path::Path::new(r"C:\Steam\steamapps\common\Game")), &before, 99);
-        let mut now = before.clone();
-        assert!(!f.step(&now, Some(10)));                                    // Discord in front: not the game
-        now.push(p(20, 11, r"C:\Steam\steamapps\common\Game\game.exe"));
-        assert!(f.step(&now, Some(20)));
-        now.push(p(21, 20, r"C:\Steam\steamapps\common\Game\crashhandler.exe"));
-        assert!(f.step(&now, Some(12)));                                     // the anti-cheat in front: not followed
-        now.retain(|x| x.pid != 20 && x.pid != 21);
-        assert!(!f.step(&now, None));                                        // ended (Steam, EAC, Discord still running)
-        // (a folder with a similar name doesn't count)
-        let mut g = Follow::new(None, Some(std::path::Path::new(r"C:\Games\Foo")), &[], 99);
-        assert!(!g.step(&[p(5, 1, r"C:\Games\Foobar\x.exe")], None));
-    }
-    #[test]
-    fn a_helper_restarting_while_the_game_runs_is_not_the_game() {
-        // the touchpad helper was running; it starts again (new process) when the
-        // game changes the screen mode, and comes to the front for a moment
-        let before = vec![p(10, 1, r"C:\Program Files\Synaptics\SynTP\SynTPEnh.exe")];
-        let mut f = Follow::new(None, Some(std::path::Path::new(r"D:\SteamLibrary\steamapps\common\Ambidextro")), &before, 99);
-        let mut now = vec![p(40, 1, r"C:\Program Files\Synaptics\SynTP\SynTPEnh.exe"),
-                           p(20, 11, r"D:\SteamLibrary\steamapps\common\Ambidextro\Ambidextro.exe")];
-        assert!(f.step(&now, Some(20)));                                    // the game runs, in front
-        assert!(f.step(&now, Some(40)));                                    // the helper in front for a moment
-        now.retain(|x| x.pid != 20);
-        assert!(!f.step(&now, Some(40)));                                   // closed: the helper doesn't keep it
-        // a program in Windows' own folder isn't the game either
-        let mut g = Follow::new(None, Some(std::path::Path::new(r"D:\Games\X")), &[], 99);
-        assert!(!g.step(&[p(50, 1, r"C:\Windows\System32\dwm.exe")], Some(50)));
-    }
-    #[test]
-    fn follows_a_launchers_children() {
-        let before = vec![p(10, 1, r"C:\x\discord.exe")];
-        let mut f = Follow::new(Some(30), None, &before, 99);
-        let mut now = before.clone();
-        now.push(p(30, 99, r"C:\RPCS3\rpcs3.exe"));
-        assert!(f.step(&now, None));
-        now.push(p(31, 30, r"C:\RPCS3\helper.exe"));
-        now.retain(|x| x.pid != 30);
-        assert!(f.step(&now, None));                                         // its child still runs
-        now.retain(|x| x.pid != 31);
-        assert!(!f.step(&now, Some(10)));
-    }
-}
+#[path = "focus_follow_tests.rs"]
+mod follow_tests;
 
 #[cfg(test)]
-mod game_watch_tests {
-    use super::*;
-    use std::time::Duration;
-    const OWN: u32 = 99;
-    fn p(pid: u32, parent: u32, path: &str) -> Proc { Proc { pid, parent, path: Some(path.into()) } }
-    fn shell(pid: u32) -> bool { pid == 5 }   // (Windows' own: explorer)
-    /// The game's window: the first of its processes that has one (`windows`).
-    fn win_of(windows: &[(u32, isize)]) -> impl Fn(&[u32]) -> isize + '_ {
-        move |pids: &[u32]| windows.iter().find(|w| pids.contains(&w.0)).map(|w| w.1).unwrap_or(0)
-    }
-    fn s(secs: u64) -> Duration { Duration::from_secs(secs) }
-    fn before() -> Vec<Proc> {
-        vec![p(5, 1, r"C:\Windows\explorer.exe"), p(10, 1, r"C:\Steam\steam.exe"),
-             p(11, 10, r"C:\Steam\bin\cef\steamwebhelper.exe"), p(12, 1, r"C:\Program Files\Synaptics\SynTP\SynTPEnh.exe"),
-             p(13, 1, r"C:\Discord\Discord.exe"), p(OWN, 5, r"C:\MaXMB\MaXMB.exe")]
-    }
-    fn steam_game() -> GameWatch {
-        GameWatch::new(Follow::new(None, Some(std::path::Path::new(r"D:\SteamLibrary\steamapps\common\Ambidextro")), &before(), OWN), OWN)
-    }
-
-    #[test]
-    fn a_steam_game_from_start_to_end() {
-        let mut g = steam_game();
-        let mut now = before();
-        let none: Vec<(u32, isize)> = vec![];
-        // Steam starting it: nothing of the game yet, Steam's window in front
-        let l = g.look(&now, Some(11), s(2), shell, win_of(&none));
-        assert_eq!(l.step, Step::Wait); assert!(!l.hide_page);
-        // the game's program runs (no window yet), the app still in front: the page stays
-        now.push(p(20, 10, r"D:\SteamLibrary\steamapps\common\Ambidextro\Ambidextro.exe"));
-        let l = g.look(&now, Some(OWN), s(4), shell, win_of(&none));
-        assert_eq!(l.step, Step::Wait); assert!(!l.hide_page); assert_eq!(l.hand_to, None);
-        // its window opens while the touchpad helper (started again) has the focus: given the focus
-        now.retain(|x| x.pid != 12); now.push(p(40, 1, r"C:\Program Files\Synaptics\SynTP\SynTPEnh.exe"));
-        let w = vec![(20, 777)];
-        let l = g.look(&now, Some(40), s(6), shell, win_of(&w));
-        assert_eq!(l.step, Step::Wait); assert_eq!(l.hand_to, Some(777)); assert!(!l.hide_page);
-        // playing: the game in front: the page is hidden now, once
-        let l = g.look(&now, Some(20), s(8), shell, win_of(&w));
-        assert_eq!(l.step, Step::Wait); assert!(l.hide_page);
-        for t in [10, 12] {
-            let l = g.look(&now, Some(20), s(t), shell, win_of(&w));
-            assert_eq!(l.step, Step::Wait); assert_eq!(l.hand_to, None); assert!(!l.hide_page);
-        }
-        // the player checks Discord for a moment: the game is still followed, its window not taken back
-        let l = g.look(&now, Some(13), s(14), shell, win_of(&w));
-        assert_eq!(l.step, Step::Wait); assert_eq!(l.hand_to, None);
-        // the game is closed (Steam, its helper and Discord keep running)
-        now.retain(|x| x.pid != 20);
-        let l = g.look(&now, Some(11), s(16), shell, win_of(&none));
-        assert_eq!(l.step, Step::Wait);                                  // one look without it
-        let l = g.look(&now, Some(11), s(18), shell, win_of(&none));
-        assert_eq!(l.step, Step::Ended);                                 // two: ended
-    }
-
-    #[test]
-    fn back_in_the_app_with_the_game_still_open_in_another_window() {
-        let mut g = steam_game();
-        let mut now = before();
-        now.push(p(20, 10, r"D:\SteamLibrary\steamapps\common\Ambidextro\Ambidextro.exe"));
-        let w = vec![(20, 777)];
-        assert_eq!(g.look(&now, Some(20), s(3), shell, win_of(&w)).step, Step::Wait);
-        assert_eq!(g.look(&now, Some(20), s(9), shell, win_of(&w)).step, Step::Wait);
-        // Alt+Tab to the app: after two looks with the app in front, game mode ends
-        assert_eq!(g.look(&now, Some(OWN), s(11), shell, win_of(&w)).step, Step::Wait);
-        let l = g.look(&now, Some(OWN), s(12), shell, win_of(&w));
-        assert_eq!(l.step, Step::Back(vec!["Ambidextro.exe".into()]));
-        assert_eq!(l.hand_to, None);                                     // (the game isn't handed the focus back)
-    }
-
-    #[test]
-    fn the_app_in_front_while_the_game_loads_isnt_coming_back() {
-        // a slow game: its program runs for a while before its window shows, the
-        // app (black) still in front: game mode stays
-        let mut g = steam_game();
-        let mut now = before();
-        now.push(p(20, 10, r"D:\SteamLibrary\steamapps\common\Ambidextro\Ambidextro.exe"));
-        let none: Vec<(u32, isize)> = vec![];
-        for t in [2, 3, 5, 6, 8, 9, 11] {
-            assert_eq!(g.look(&now, Some(OWN), s(t), shell, win_of(&none)).step, Step::Wait);
-        }
-        // then its window shows (it takes the focus itself): nothing to hand over
-        let w = vec![(20, 777)];
-        let l = g.look(&now, Some(20), s(12), shell, win_of(&w));
-        assert_eq!(l.step, Step::Wait); assert_eq!(l.hand_to, None);
-    }
-
-    #[test]
-    fn a_local_game_starting_with_the_app_still_in_front() {
-        // (a game or PS3 game started directly: its process runs at once, while the
-        // app still has the front: the page isn't hidden then (that would give the
-        // window the focus and end game mode before the game began); once the
-        // game's window is in front, it is)
-        let mut g = GameWatch::new(Follow::new(Some(30), Some(std::path::Path::new(r"C:\RPCS3")), &before(), OWN), OWN);
-        let mut now = before();
-        now.push(p(30, OWN, r"C:\RPCS3\rpcs3.exe"));
-        let none: Vec<(u32, isize)> = vec![];
-        for t in [2, 3, 5] {
-            let l = g.look(&now, Some(OWN), s(t), shell, win_of(&none));
-            assert_eq!(l.step, Step::Wait); assert!(!l.hide_page);
-        }
-        // its window opens behind the app's focus: handed the focus (the page waits)
-        let l = g.look(&now, Some(OWN), s(6), shell, win_of(&[(30, 4)]));
-        assert_eq!(l.hand_to, Some(4)); assert!(!l.hide_page); assert_eq!(l.step, Step::Wait);
-        // the game in front: the page is hidden
-        let l = g.look(&now, Some(30), s(8), shell, win_of(&[(30, 4)]));
-        assert!(l.hide_page); assert_eq!(l.step, Step::Wait);
-        // playing on: game mode stays
-        for t in [9, 11, 12, 14] { assert_eq!(g.look(&now, Some(30), s(t), shell, win_of(&[(30, 4)])).step, Step::Wait); }
-    }
-
-    #[test]
-    fn a_slow_pc_steam_game_with_the_app_in_front_while_it_loads() {
-        let mut g = steam_game();
-        let mut now = before();
-        let none: Vec<(u32, isize)> = vec![];
-        // Steam's launching box in front, the game's program starts
-        assert_eq!(g.look(&now, Some(11), s(2), shell, win_of(&none)).step, Step::Wait);
-        now.push(p(20, 10, r"D:\SteamLibrary\steamapps\common\Ambidextro\Ambidextro.exe"));
-        let l = g.look(&now, Some(11), s(4), shell, win_of(&none));
-        assert_eq!(l.step, Step::Wait); assert!(!l.hide_page);            // (Steam's box: the page isn't hidden)
-        // the box closes: the app in front again for a long while (the game loading)
-        for t in [6, 8, 9, 11, 12, 14, 15, 17, 20, 25] {
-            let l = g.look(&now, Some(OWN), s(t), shell, win_of(&none));
-            assert_eq!(l.step, Step::Wait); assert!(!l.hide_page);
-        }
-        // the game's window opens behind the app's focus: given the focus, then hidden page
-        let w = vec![(20, 777)];
-        assert_eq!(g.look(&now, Some(OWN), s(27), shell, win_of(&w)).hand_to, Some(777));
-        let l = g.look(&now, Some(20), s(29), shell, win_of(&w));
-        assert!(l.hide_page); assert_eq!(l.step, Step::Wait);
-        // quitting the game: back by itself
-        now.retain(|x| x.pid != 20);
-        assert_eq!(g.look(&now, Some(11), s(31), shell, win_of(&none)).step, Step::Wait);
-        assert_eq!(g.look(&now, Some(11), s(32), shell, win_of(&none)).step, Step::Ended);
-    }
-
-    #[test]
-    fn a_game_that_never_shows_up() {
-        let mut g = steam_game();
-        let now = before();
-        let none: Vec<(u32, isize)> = vec![];
-        assert_eq!(g.look(&now, Some(OWN), s(60), shell, win_of(&none)).step, Step::Wait);
-        assert_eq!(g.look(&now, Some(11), s(179), shell, win_of(&none)).step, Step::Wait);   // (Steam's window: not the game)
-        assert_eq!(g.look(&now, Some(OWN), s(181), shell, win_of(&none)).step, Step::NeverShowed);
-    }
-
-    #[test]
-    fn a_local_game_and_the_program_it_starts() {
-        // a game started directly (its process known) that starts the real game and closes
-        let mut g = GameWatch::new(Follow::new(Some(30), Some(std::path::Path::new(r"E:\Games\Foo")), &before(), OWN), OWN);
-        let mut now = before();
-        now.push(p(30, OWN, r"E:\Games\Foo\launcher.exe"));
-        let l = g.look(&now, Some(30), s(2), shell, win_of(&[(30, 5)]));
-        assert!(l.hide_page); assert_eq!(l.hand_to, None);
-        now.push(p(31, 30, r"C:\Users\x\AppData\Foo\game.exe"));   // (outside the folder: followed as its child)
-        now.retain(|x| x.pid != 30);
-        let w = vec![(31, 9)];
-        let l = g.look(&now, Some(OWN), s(4), shell, win_of(&w));
-        assert_eq!(l.step, Step::Wait); assert_eq!(l.hand_to, Some(9));   // the real game's window gets the focus
-        now.retain(|x| x.pid != 31);
-        assert_eq!(g.look(&now, Some(OWN), s(6), shell, win_of(&[])).step, Step::Wait);
-        assert_eq!(g.look(&now, Some(OWN), s(8), shell, win_of(&[])).step, Step::Ended);
-    }
-
-    #[test]
-    fn explorer_in_front_doesnt_become_the_game() {
-        // (a store link opened through Windows: explorer in front for a moment)
-        let mut g = GameWatch::new(Follow::new(None, None, &before(), OWN), OWN);
-        let mut now = before();
-        assert_eq!(g.look(&now, Some(5), s(2), shell, win_of(&[])).step, Step::Wait);
-        // the game started by its store shows its window: followed from the front
-        now.push(p(50, 10, r"C:\Games\Bar\bar.exe"));
-        let l = g.look(&now, Some(50), s(4), shell, win_of(&[(50, 3)]));
-        assert!(l.hide_page);
-        now.retain(|x| x.pid != 50);
-        assert_eq!(g.look(&now, Some(5), s(6), shell, win_of(&[])).step, Step::Wait);
-        assert_eq!(g.look(&now, Some(5), s(8), shell, win_of(&[])).step, Step::Ended);
-    }
-}
+#[path = "focus_game_watch_tests.rs"]
+mod game_watch_tests;
 
 /// The controller always gets the app back. Windows sometimes doesn't hand
 /// the foreground (or the page's focus) back to the app after the Internet
@@ -873,8 +647,8 @@ mod game_watch_tests {
 /// watched here, and a press brings the app back to the front with its page
 /// focused. While a game runs, a press only does that once the game has no
 /// window in front any more (it ended without the app noticing): game mode
-/// ends then too. Not during the Internet Browser or a file window (they
-/// read the controller themselves).
+/// ends then too. Not during the Internet Browser, a file window or a sign-in
+/// window (they read the controller themselves).
 pub fn start_pad_watch(app: AppHandle) {
     #[cfg(windows)]
     std::thread::spawn(move || {
@@ -885,7 +659,10 @@ pub fn start_pad_watch(app: AppHandle) {
         let mut last_front = 0u64;
         loop {
             std::thread::sleep(Duration::from_millis(50));
-            if crate::browser::session_active() || crate::browser::picker_active() { prev = u32::MAX; continue; }
+            // (a sign-in window -- Linked Accounts' Epic Games / GOG -- reads it too: a press brought
+            // MaXMB's window over it, the sign-in page never getting the controller. Its on-screen
+            // keyboard, up on MaXMB's page: watched, as the menus are)
+            if crate::browser::session_active() || crate::browser::picker_active() || crate::browser::signin_active() { prev = u32::MAX; continue; }
             let Some(w) = app.get_webview_window("main") else { continue };
             let Ok(h) = w.hwnd() else { continue };
             let h = h.0 as isize;
@@ -943,8 +720,11 @@ mod win {
         fn SwitchToThisWindow(h: HWND, alt_tab: BOOL);
         fn SetForegroundWindow(h: HWND) -> BOOL;
         fn BringWindowToTop(h: HWND) -> BOOL;
-        fn ShowWindow(h: HWND, cmd: i32) -> BOOL;
         fn IsIconic(h: HWND) -> BOOL;
+        fn IsWindow(h: HWND) -> BOOL;
+        fn IsHungAppWindow(h: HWND) -> BOOL;
+        fn ShowWindowAsync(h: HWND, cmd: i32) -> BOOL;
+        fn SendMessageTimeoutW(h: HWND, msg: u32, w: usize, l: isize, flags: u32, ms: u32, result: *mut usize) -> isize;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
         fn EnumWindows(cb: extern "system" fn(HWND, isize) -> BOOL, l: isize) -> BOOL;
         fn IsWindowVisible(h: HWND) -> BOOL;
@@ -1013,10 +793,22 @@ mod win {
         f.found
     }
 
+    /// The window there and answering (a quick WM_NULL, 300 ms at most): not one of a program that's
+    /// closing or stuck -- the front handed to one such (a game's window a moment after its emulator
+    /// closed) is the likeliest way MaXMB's own window was left frozen with it.
+    pub fn answers(h: HWND) -> bool {
+        if h == 0 { return false; }
+        unsafe {
+            if IsWindow(h) == 0 || IsHungAppWindow(h) != 0 { return false; }
+            let mut r = 0usize;
+            SendMessageTimeoutW(h, 0 /* WM_NULL */, 0, 0, 0x0002 /* SMTO_ABORTIFHUNG */, 300, &mut r) != 0
+        }
+    }
     pub fn force_foreground(h: HWND) {
         if h == 0 { return; }
         unsafe {
-            if IsIconic(h) != 0 { ShowWindow(h, SW_RESTORE); }
+            // (not shown with ShowWindow: it waits for the window's program, which may not answer)
+            if IsIconic(h) != 0 { ShowWindowAsync(h, SW_RESTORE); }
             if GetForegroundWindow() == h { return; }
             // (no joining of the foreground program's input (AttachThreadInput): a
             // program that doesn't answer, like a game closing, would freeze the
@@ -1154,6 +946,41 @@ mod win {
                 if h != 0 { SetPriorityClass(h, class); CloseHandle(h); }
             }
         }
+    }
+
+    /// A process's command line (Windows 8.1 and later: NtQueryInformationProcess's
+    /// ProcessCommandLineInformation, with the limited query right).
+    fn command_line(pid: u32) -> Option<String> {
+        #[link(name = "ntdll")]
+        extern "system" { fn NtQueryInformationProcess(h: HANDLE, class: u32, info: *mut u64, len: u32, ret: *mut u32) -> i32; }
+        unsafe {
+            let h = OpenProcess(PROCESS_QUERY_LIMITED_INFORMATION, 0, pid);
+            if h == 0 { return None; }
+            let mut buf: Vec<u64> = vec![0; 1024];
+            let mut need = 0u32;
+            let mut st = NtQueryInformationProcess(h, 60, buf.as_mut_ptr(), (buf.len() * 8) as u32, &mut need);
+            if st != 0 && need as usize > buf.len() * 8 && need < 1 << 20 {
+                buf = vec![0; need as usize / 8 + 1];
+                st = NtQueryInformationProcess(h, 60, buf.as_mut_ptr(), (buf.len() * 8) as u32, &mut need);
+            }
+            CloseHandle(h);
+            if st != 0 { return None; }
+            // (a UNICODE_STRING: its length in bytes, then where its text is: right after it, in the buffer)
+            let bytes = std::slice::from_raw_parts(buf.as_ptr() as *const u8, buf.len() * 8);
+            let len = u16::from_ne_bytes([bytes[0], bytes[1]]) as usize;
+            let at = std::mem::size_of::<usize>();
+            let ptr = if at == 8 { u64::from_ne_bytes(bytes[8..16].try_into().ok()?) as usize } else { u32::from_ne_bytes(bytes[4..8].try_into().ok()?) as usize };
+            let off = ptr.checked_sub(bytes.as_ptr() as usize)?;
+            let text = bytes.get(off..off + len)?;
+            Some(String::from_utf16_lossy(&text.chunks_exact(2).map(|c| u16::from_ne_bytes([c[0], c[1]])).collect::<Vec<_>>()))
+        }
+    }
+    pub fn command_lines_in(dir: &Path) -> Vec<String> {
+        let norm = |s: &str| s.replace('/', "\\").trim_end_matches('\\').to_lowercase();
+        let d = norm(&dir.display().to_string());
+        if d.is_empty() { return Vec::new(); }
+        processes(true).into_iter().filter(|p| p.path.as_deref().map(|x| norm(x).starts_with(&format!("{d}\\"))).unwrap_or(false))
+            .filter_map(|p| command_line(p.pid)).collect()
     }
 
     /// Every running process (with its program's path when `paths`).

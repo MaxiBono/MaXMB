@@ -26,7 +26,7 @@ export const FriendMethods = {
       if (acct) {
         // the player's own card; its trophy level comes from Friend
         // Personalization when set, otherwise a stable random value.
-        // (2.0.0: Automatic becomes the Trophy Level of every user once, a level
+        // (2.1.0: Automatic becomes the Trophy Level of every user once, a level
         // chosen before it existed included; chosen again afterwards, it stays)
         if (!this._friendCfg().levelAuto) {
           const c = { ...this._friendCfg(), levelAuto: true }; delete c.playerLevel;

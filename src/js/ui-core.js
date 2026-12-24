@@ -32,14 +32,54 @@ export function randomPsnAvatar() {
 export const spinAt = () => `animation-delay:-${Math.round(performance.now() % 900)}ms`;
 // Avatars loading (Avatar selection, PSN cards): a box with the class av-wait
 // shows the media loading icon until its picture is there.
-function avDone(img) { const p = img && img.parentElement; if (p && p.classList.contains("av-wait")) p.classList.remove("av-wait"); }
-document.addEventListener("load", (e) => { if (e.target && e.target.tagName === "IMG") { avDone(e.target); avatarFill(e.target); } }, true);
+// (a grid square's checkbox is in the box too: never the picture it waits for)
+function avDone(img) { const p = img && img.parentElement; if (p && p.classList.contains("av-wait") && !img.classList.contains("lpg-check")) p.classList.remove("av-wait"); }
+document.addEventListener("load", (e) => { if (e.target && e.target.tagName === "IMG") { e.target.classList.remove("img-failed"); avDone(e.target); avatarFill(e.target); } }, true);
+// A media picture (a game's icon, a cover, a thumbnail, an avatar) still loading: the rotating
+// loading icon in its place (and, in the XMB's own lists, the section's icon flat in its middle)
+// until it's there. One that can't be shown (its file gone, unreadable) keeps the loading icon:
+// never the webview's broken picture sign. (xmb-shared.js watchArtLoading, usermenus.js, trophies.js)
+const SPIN = `<img class="art-spin" src="./assets/icons/system/loading_icon.png" alt="">`;
+export function artWait(img, flat = null) {
+  const host = img && img.parentElement; if (!host) return;
+  const done = (h) => { h.classList.remove("art-loading"); h.querySelectorAll(":scope > .art-spin, :scope > .art-flat").forEach((n) => n.remove()); };
+  // (there already: no loading icon)
+  if (img.complete && img.naturalWidth) { done(host); return; }
+  img.decoding = "async";
+  host.classList.add("art-loading");
+  if (!host.querySelector(":scope > .art-spin")) host.insertAdjacentHTML("beforeend", SPIN
+    + (flat ? `<span class="art-flat" style="--flat:${flat === "var" ? "var(--sec-flat)" : `url('${String(flat).replace(/'/g, "%27")}')`}"></span>` : ""));
+  if (img._artWait) return;
+  img._artWait = true;
+  img.addEventListener("load", () => { if (img.parentElement) done(img.parentElement); });
+}
+// Any other picture from the computer that can't be shown: its box shows the loading icon (when
+// the picture is all it holds), or the picture is hidden: never the broken picture sign. A picture
+// already waiting with the loading icon keeps it. (The system's own pictures, and a video's still
+// that gives way to the video itself, see watchStillFallback, are left to their own handling.)
+const ROW_PICS = "img.art-img, img.ff-thumb, img.item-avatar, img.ic-pic";
+document.addEventListener("error", (e) => {
+  const img = e.target; if (!img || img.tagName !== "IMG") return;
+  const src = img.getAttribute("src");
+  if (!src || /^(\.\/)?assets\//.test(src) || img.dataset.vsrc || img.classList.contains("art-spin") || img.classList.contains("lpg-check")) return;
+  const host = img.parentElement; if (!host) { img.classList.add("img-failed"); return; }
+  if (host.classList.contains("av-wait") || host.classList.contains("art-loading")) return;
+  if (img.matches(ROW_PICS)) { artWait(img, img.closest(".has-flat") ? "var" : null); return; }
+  if (host.children.length === 1 && getComputedStyle(host, "::before").content === "none") {
+    if (getComputedStyle(host).position === "static") host.style.position = "relative";
+    host.classList.add("av-wait"); return;
+  }
+  img.classList.add("img-failed");
+}, true);
 // A card's avatar fills its window: a picture saved with a thin empty strip along an edge (a
 // square picture a few pixels short of its file) is shown from where the picture itself starts,
 // so no strip of what's behind the card shows beside it. A picture whose figure stands on an
 // empty background (a PSN avatar's head and shoulders) is a shape of its own: shown whole, as
 // in Change Avatar. The edge is found once per picture.
 const _avEdge = new Map();
+// (a picture with see-through parts -- a logo, a figure on nothing --: on the selected friend card
+// the card's colour isn't drawn under its edge, styles-profile.css .av-clear)
+const _avClear = new Map();
 const AV_FILL = ".fc-av:not(.fc-stock), .pp-av > img:not(.fc-stock), .tm-av";
 function avatarEdge(src) {
   let p = _avEdge.get(src);
@@ -53,7 +93,11 @@ function avatarEdge(src) {
     const d = cx.getImageData(0, 0, w, h).data, on = (x, y) => d[(y * w + x) * 4 + 3] >= 200; let x0 = w, y0 = h, x1 = -1, y1 = -1;
     for (let y = 0; y < h; y++) for (let x = 0; x < w; x++) if (on(x, y)) { if (x < x0) x0 = x; if (x > x1) x1 = x; if (y < y0) y0 = y; if (y > y1) y1 = y; }
     cv.width = cv.height = 0;
-    if (x1 < 0) return "";
+    if (x1 < 0) { _avClear.set(src, true); return ""; }
+    // (see-through inside the picture itself, not only a thin strip along its edge or its rounded
+    // corners: more than 6 % of it)
+    { let n = 0; for (let y = y0; y <= y1; y++) for (let x = x0; x <= x1; x++) if (!on(x, y)) n++;
+      _avClear.set(src, n / Math.max(1, (x1 - x0 + 1) * (y1 - y0 + 1)) > 0.06); }
     const m = [y0 / h, (w - 1 - x1) / w, (h - 1 - y1) / h, x0 / w];
     // (no edge; a wide one; or the picture's own edge not a straight line where the strip ends
     // -- a figure on an empty background, not a square with a strip: left as it is)
@@ -76,22 +120,23 @@ export function avatarFillStyle(src) { const v = _avEdge.get(src); return typeof
 // window (trimmed of a thin empty strip, "av-trim") is drawn all over it.
 export function avatarSlotAttrs(src) {
   const trim = !!avatarFillStyle(src);
-  return { cls: trim ? " av-trim" : "", style: src ? `--avm:url('${String(src).replace(/'/g, "%27")}')` : "" };
+  // (see-through, known already: so from the start, see styles-profile.css .av-clear)
+  return { cls: (trim ? " av-trim" : "") + (_avClear.get(src) ? " av-clear" : ""), style: src ? `--avm:url('${String(src).replace(/'/g, "%27")}')` : "" };
 }
 export function avatarFill(img) {
   if (!img || !img.matches || !img.matches(AV_FILL)) return;
   // (the system's own pictures -- the default faces -- are drawn as they are)
-  const src = img.currentSrc || img.getAttribute("src"); if (!src || /^data:/.test(src) || /assets\/icons\//.test(src)) return;
+  // (its src: the picture it is -- a copy made for its size, prescale.js, is the same picture --)
+  const src = img.getAttribute("src") || img.currentSrc; if (!src || /^data:/.test(src) || /assets\/icons\//.test(src)) return;
   const set = (v) => {
-    if (!img.isConnected || (img.currentSrc || img.getAttribute("src")) !== src) return;
+    if (!img.isConnected || (img.getAttribute("src") || img.currentSrc) !== src) return;
     img.style.objectViewBox = v || "";
     // (trimmed: the picture fills its window, the light over all of it)
-    const slot = img.parentElement; if (slot && slot.matches(".fc-avslot")) slot.classList.toggle("av-trim", !!v);
+    const slot = img.parentElement; if (slot && slot.matches(".fc-avslot")) { slot.classList.toggle("av-trim", !!v); slot.classList.toggle("av-clear", !!_avClear.get(src)); }
   };
   const e = avatarEdge(src);
   if (typeof e === "string") set(e); else e.then(set);
 }
-document.addEventListener("error", (e) => { if (e.target && e.target.tagName === "IMG" && e.target.getAttribute("src")) avDone(e.target); }, true);
 // (pictures already there when the box is made)
 export function avWaitCheck(root) {
   for (const box of (root || document).querySelectorAll(".av-wait")) {
@@ -177,8 +222,9 @@ export function watchFarImages(root) {
     if (img._loading && img._src) { img._src.onload = img._src.onerror = null; img._src.src = ""; img._src = null; img._loading = false; }
     if (img._cv) { img._cv.width = 0; img._cv.remove(); img._cv = null; img.style.display = ""; }
     if (img.getAttribute("src") && !img.dataset.vsrc) { img.dataset.far = img.getAttribute("src"); img.removeAttribute("src"); }
-    // (the Photo Gallery's: the loading icon again until it's drawn again)
-    if (img.parentElement && img.parentElement.classList.contains("avpick-cell") && img.parentElement.closest(".photogrid")) img.parentElement.classList.add("av-wait");
+    // (a grid's square: the loading icon again until it's drawn again -- a picture let go while
+    // loading would show the broken picture sign --)
+    if (img.parentElement && img.parentElement.classList.contains("avpick-cell")) img.parentElement.classList.add("av-wait");
   };
   // (the cells are watched: a picture's own element is hidden while its drawing shows)
   const io = new IntersectionObserver((es) => {
